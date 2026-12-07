@@ -97,7 +97,7 @@ with safe defaults, so a subclass only overrides what it needs.
 
 ```mermaid
 flowchart LR
-    hooks["service_version<br/>instructions<br/>create_middleware()"] --> app
+    hooks["service_version<br/>instructions · bootstrap_instructions()<br/>create_middleware()"] --> app
     auth{{"auth provider<br/>(see below)"}} --> app
     app["FastMCP(name, version,<br/>instructions, auth, middleware)"]
     svc["service.register_mcp_tools(mcp)"] --> app
@@ -130,6 +130,42 @@ with `--no-auth`.
 
 The hook is never called for stdio, so a provider that needs network access or secrets
 doesn't affect local runs.
+
+### Tool discovery
+
+`MCP_TOOL_DISCOVERY=dynamic` (the default) wraps the registered catalog with FastMCP's
+native `BM25SearchTransform` — discovery and dispatch stay FastMCP's job. The kit only
+adds three things, all inside `create_mcp_app()`, so stdio, HTTP and `create_asgi_app()`
+all behave the same:
+
+```mermaid
+flowchart LR
+    reg["service.register_mcp_tools(mcp)"] --> add
+    kit["get_instructions tool<br/>(when instructions exist, pinned)"] --> add["mcp.add_transform(BM25SearchTransform)"]
+    add --> clients["clients see:<br/>search_tools · call_tool<br/>(+ get_instructions)"]
+```
+
+- **`get_instructions`.** A pinned tool that returns `instructions`, registered before the
+  transform so it stays visible and callable, and annotated read-only/idempotent so
+  clients that auto-approve safe tools do not prompt for it. Detailed instructions never
+  reach the constructor or search results in dynamic mode.
+- **Bootstrap text.** `bootstrap_instructions()` (or text derived from the service
+  description) replaces `instructions` in the initialize response; returning `""` sends
+  none.
+- **Startup collision check.** A FastMCP lifespan collects tools from two sources —
+  the real catalog with the transform bypassed, and the server's providers listed
+  directly before any server-level transform — and fails startup (`ValueError`) if a
+  service tool shadows `search_tools`, `call_tool` or `get_instructions`. The provider
+  listing applies no auth, enabled or visibility filtering, so hidden tools on the server
+  itself (auth-only, app-only, tag-disabled) are caught too; a mounted server is listed
+  through its own filtered `list_tools`, so a reserved name hidden inside one is not
+  reported (documented limit). FastMCP treats duplicate names as a silent overwrite, so
+  the kit registers its own `get_instructions` first, marked in tool `meta`, and the same
+  two-source check detects a service tool on the server itself overwriting it, hidden or
+  not.
+
+`MCP_TOOL_DISCOVERY=eager` skips all of it: today's behavior, full catalog and detailed
+instructions on connect.
 
 ## Configuration
 
