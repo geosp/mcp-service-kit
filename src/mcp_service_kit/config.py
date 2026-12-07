@@ -88,8 +88,10 @@ class BaseServerConfig(BaseSettings):
     Base server configuration
 
     Selects the transport and controls how the server listens for connections
-    when using HTTP transport. The environment variables (MCP_TRANSPORT,
-    MCP_HOST, MCP_PORT, MCP_AUTH_ENABLED) are the ones the standard CLI sets.
+    when using HTTP transport, and how the tool catalog is advertised to
+    clients. The environment variables (MCP_TRANSPORT, MCP_HOST, MCP_PORT,
+    MCP_AUTH_ENABLED, MCP_TOOL_DISCOVERY, MCP_TOOL_SEARCH_MAX_RESULTS) are
+    the ones the standard CLI sets.
     """
     model_config = SettingsConfigDict(env_prefix="MCP_", extra="ignore")
 
@@ -111,8 +113,26 @@ class BaseServerConfig(BaseSettings):
         default=True,
         description="Whether authentication is enabled (when transport=http)"
     )
+    tool_discovery: Literal["dynamic", "eager"] = Field(
+        default="dynamic",
+        description=(
+            "How the tool catalog is advertised: 'dynamic' shows only the "
+            "search/dispatch tools, 'eager' lists every tool directly"
+        )
+    )
+    tool_search_max_results: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum tools returned by one search_tools query"
+    )
 
     @field_validator("transport", mode="before")
     @classmethod
     def _lowercase_transport(cls, value: object) -> object:
+        return value.lower() if isinstance(value, str) else value
+
+    @field_validator("tool_discovery", mode="before")
+    @classmethod
+    def _lowercase_tool_discovery(cls, value: object) -> object:
         return value.lower() if isinstance(value, str) else value

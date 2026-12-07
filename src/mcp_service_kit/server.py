@@ -20,6 +20,7 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import Middleware
 from starlette.types import ASGIApp
 
+from . import discovery
 from .config import BaseServerConfig
 
 # Get module logger
@@ -134,9 +135,29 @@ class BaseMCPServer(abc.ABC):
     @property
     def instructions(self) -> str | None:
         """
-        Optional instructions sent to MCP clients on initialization
+        Optional detailed instructions for this server's tools
 
-        Override this to tell clients' LLMs how to use the server's tools.
+        In dynamic tool discovery mode (the default) these are not sent to
+        clients at initialization; clients receive them by calling the
+        automatically registered get_instructions tool. Override this to
+        provide them.
+        """
+        return None
+
+    def bootstrap_instructions(self) -> str | None:
+        """
+        Short guidance sent to MCP clients on initialization
+
+        In dynamic tool discovery mode this replaces ``instructions`` in the
+        initialize response, so the detailed instructions stay behind the
+        get_instructions tool. Returning None (the default) derives the text
+        from the service description and the available discovery operations.
+        Returning "" deliberately sends no bootstrap text at all. Override it
+        to keep essential workflow or safety guidance visible to clients that
+        never call get_instructions.
+
+        Returns:
+            Bootstrap instructions, or None to derive them
         """
         return None
 
@@ -196,17 +217,53 @@ class BaseMCPServer(abc.ABC):
                     "anyone who can reach the port can call every tool"
                 )
 
+        detailed = self.instructions
+        dynamic = self.config.tool_discovery == "dynamic"
+        has_detailed = bool(detailed)
+
+        transform = None
+        lifespan = None
+        if dynamic:
+            always_visible = (
+                [discovery.INSTRUCTIONS_TOOL_NAME] if has_detailed else []
+            )
+            transform = discovery.build_search_transform(
+                self.config.tool_search_max_results, always_visible
+            )
+            lifespan = discovery.discovery_lifespan(
+                transform, instructions_tool_registered=has_detailed
+            )
+            derived_instructions = self.bootstrap_instructions()
+            if derived_instructions is None:
+                derived_instructions = discovery.bootstrap_instructions(
+                    self.service_description, has_detailed
+                )
+            init_instructions = derived_instructions
+        else:
+            init_instructions = detailed
+
         # Create MCP app
         mcp = FastMCP(
             self.service.get_service_name(),
-            instructions=self.instructions,
+            instructions=init_instructions,
             version=self.service_version,
             auth=auth_provider,
             middleware=self.create_middleware(),
+            lifespan=lifespan,
         )
+
+        if dynamic and has_detailed:
+            # Register the kit's get_instructions before the service tools so
+            # a colliding service tool overwrites it (FastMCP only warns on
+            # duplicates); the lifespan check then sees the missing kit meta
+            # marker and fails startup instead of shadowing silently.
+            mcp.add_tool(discovery.make_instructions_tool(detailed))
 
         # Register service tools
         self.service.register_mcp_tools(mcp)
+
+        if dynamic:
+            mcp.add_transform(transform)
 
         logger.info(f"FastMCP application created for {self.service.get_service_name()}")
         return mcp
@@ -362,10 +419,12 @@ Examples:
   {service_name} --mode http --port 3000  # Serve MCP over HTTP at :3000/mcp
 
 Standard Environment Variables:
-  MCP_TRANSPORT         Transport mode: stdio or http (default: stdio)
-  MCP_HOST              Host to bind to for HTTP mode (default: 0.0.0.0)
-  MCP_PORT              Port to bind to for HTTP mode (default: 3000)
-  MCP_AUTH_ENABLED      Use the server's auth provider in HTTP mode (default: true)
+  MCP_TRANSPORT              Transport mode: stdio or http (default: stdio)
+  MCP_HOST                   Host to bind to for HTTP mode (default: 0.0.0.0)
+  MCP_PORT                   Port to bind to for HTTP mode (default: 3000)
+  MCP_AUTH_ENABLED           Use the server's auth provider in HTTP mode (default: true)
+  MCP_TOOL_DISCOVERY         Tool catalog mode: dynamic or eager (default: dynamic)
+  MCP_TOOL_SEARCH_MAX_RESULTS  Tools returned per search query, 1-20 (default: 5)
         """
     )
 
@@ -397,6 +456,23 @@ Standard Environment Variables:
         help="Disable the auth provider in HTTP mode (not recommended for production)"
     )
 
+    # Defaults to None so that MCP_TOOL_DISCOVERY / MCP_TOOL_SEARCH_MAX_RESULTS
+    # from the environment are only overridden when given explicitly.
+    parser.add_argument(
+        "--tool-discovery",
+        choices=["dynamic", "eager"],
+        default=None,
+        help="Tool catalog mode: dynamic (search interface) or eager (full list)"
+             " (default: MCP_TOOL_DISCOVERY, else dynamic)"
+    )
+
+    parser.add_argument(
+        "--tool-search-max-results",
+        type=int,
+        default=None,
+        help="Maximum tools returned per search query (default: MCP_TOOL_SEARCH_MAX_RESULTS, else 5)"
+    )
+
     parser.add_argument(
         "--log-level",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -425,6 +501,10 @@ def apply_cli_args_to_environment(args: argparse.Namespace) -> None:
         os.environ["MCP_PORT"] = str(args.port)
     if args.no_auth:
         os.environ["MCP_AUTH_ENABLED"] = "false"
+    if args.tool_discovery is not None:
+        os.environ["MCP_TOOL_DISCOVERY"] = args.tool_discovery
+    if args.tool_search_max_results is not None:
+        os.environ["MCP_TOOL_SEARCH_MAX_RESULTS"] = str(args.tool_search_max_results)
 
     os.environ["LOG_LEVEL"] = args.log_level
 

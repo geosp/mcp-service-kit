@@ -16,7 +16,9 @@ def make_server(server_class=DummyServer, **config):
 
 
 async def test_create_mcp_app_registers_tools():
-    mcp = make_server().create_mcp_app()
+    # Pinned to eager: this asserts the pre-0.3 direct-call contract. The new
+    # dynamic default is covered in tests/test_discovery.py.
+    mcp = make_server(tool_discovery="eager").create_mcp_app()
     async with Client(mcp) as client:
         tools = await client.list_tools()
         assert [t.name for t in tools] == ["add"]
@@ -119,7 +121,9 @@ class ConfiguredServer(DummyServer):
 
 
 async def test_metadata_and_middleware_reach_fastmcp():
-    mcp = make_server(ConfiguredServer).create_mcp_app()
+    # Pinned to eager: the detailed instructions reach the client only when
+    # discovery is off (dynamic mode sends bootstrap text instead).
+    mcp = make_server(ConfiguredServer, tool_discovery="eager").create_mcp_app()
     assert mcp.version == "0.0.0"
     assert mcp.instructions == "Use add for arithmetic."
     assert any(type(m).__name__ == "TimingMiddleware" for m in mcp.middleware)

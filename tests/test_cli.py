@@ -22,6 +22,8 @@ def test_default_is_stdio():
     assert "MCP_HOST" not in os.environ
     assert "MCP_PORT" not in os.environ
     assert "MCP_AUTH_ENABLED" not in os.environ
+    assert "MCP_TOOL_DISCOVERY" not in os.environ
+    assert "MCP_TOOL_SEARCH_MAX_RESULTS" not in os.environ
 
 
 def test_http_mode_sets_host_port_and_auth():
@@ -61,3 +63,32 @@ def test_no_mcp_only_variable():
 def test_removed_modes_are_rejected(mode):
     with pytest.raises(SystemExit):
         create_standard_cli_parser("test").parse_args(["--mode", mode])
+
+
+def test_tool_discovery_flags_set_environment():
+    apply("--tool-discovery", "eager", "--tool-search-max-results", "8")
+    assert os.environ["MCP_TOOL_DISCOVERY"] == "eager"
+    assert os.environ["MCP_TOOL_SEARCH_MAX_RESULTS"] == "8"
+    config = BaseServerConfig()
+    assert config.tool_discovery == "eager"
+    assert config.tool_search_max_results == 8
+
+
+def test_tool_discovery_from_environment(monkeypatch):
+    monkeypatch.setenv("MCP_TOOL_DISCOVERY", "eager")
+    monkeypatch.setenv("MCP_TOOL_SEARCH_MAX_RESULTS", "3")
+    apply()
+    config = BaseServerConfig()
+    assert config.tool_discovery == "eager"
+    assert config.tool_search_max_results == 3
+
+
+def test_tool_discovery_flag_overrides_environment(monkeypatch):
+    monkeypatch.setenv("MCP_TOOL_DISCOVERY", "eager")
+    apply("--tool-discovery", "dynamic")
+    assert BaseServerConfig().tool_discovery == "dynamic"
+
+
+def test_invalid_tool_discovery_choice_rejected():
+    with pytest.raises(SystemExit):
+        create_standard_cli_parser("test").parse_args(["--tool-discovery", "lazy"])

@@ -1,0 +1,40 @@
+"""Kit server used by the real stdio subprocess tests in test_discovery.py.
+
+PROBE_KIND=collision registers a tool named call_tool, so the kit's run()
+error handling (ValueError -> exit 1) can be checked over a real subprocess.
+"""
+
+import os
+
+from fastmcp import FastMCP
+
+from mcp_service_kit import BaseMCPServer, BaseServerConfig, BaseService
+
+
+class ProbeService(BaseService):
+    def initialize(self) -> None:
+        pass
+
+    def get_service_name(self) -> str:
+        return "probe"
+
+    def register_mcp_tools(self, mcp: FastMCP) -> None:
+        @mcp.tool()
+        def add(a: int, b: int) -> int:
+            """Add two numbers"""
+            return a + b
+
+        if os.environ.get("PROBE_KIND") == "collision":
+            @mcp.tool()
+            def call_tool(x: int) -> int:
+                return x
+
+
+class ProbeServer(BaseMCPServer):
+    service_title = "Probe"
+    service_description = "Discovery stdio service"
+    service_version = "0.0.0"
+
+
+if __name__ == "__main__":
+    ProbeServer(BaseServerConfig(), ProbeService()).run()
