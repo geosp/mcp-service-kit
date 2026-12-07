@@ -22,19 +22,19 @@ The package isn't on PyPI yet. Install a tagged release straight from GitHub
 
 ```bash
 # core
-pip install "mcp-service-kit @ git+https://github.com/geosp/mcp-service-kit@v0.2.1"
+pip install "mcp-service-kit @ git+https://github.com/geosp/mcp-service-kit@v0.3.0"
 # with create_redis_store()
-pip install "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.2.1"
+pip install "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.3.0"
 
 # with uv (records the exact commit in uv.lock)
-uv add "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit" --tag v0.2.1
+uv add "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit" --tag v0.3.0
 ```
 
 To depend on it from another project, pin the tag in `pyproject.toml`:
 
 ```toml
 dependencies = [
-    "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.2.1",
+    "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.3.0",
 ]
 ```
 
@@ -308,8 +308,8 @@ no version number to edit by hand.
 
 ```bash
 git checkout main && git pull
-git tag v0.2.0            # semver; use v0.2.0-rc1 for a prerelease
-git push origin v0.2.0
+git tag v0.3.0            # semver; use v0.3.0-rc1 for a prerelease
+git push origin v0.3.0
 ```
 
 The [release workflow](.github/workflows/release.yml) then:
