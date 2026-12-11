@@ -1,13 +1,13 @@
 ---
 title: Discoverable tool contracts in eager and dynamic modes
-status: implemented
+status: closed
 created: 2026-12-10
 updated: 2026-12-11
 risk: rigorous  # lightweight | standard | rigorous; see impl-plan SKILL.md, Review policy
 triggers: [public-contract, security]
 design_review: { status: waived, rounds: 1, last: 2026-12-10 }
 approved: 2026-12-10
-adr_review: null
+adr_review: 2026-12-11
 ---
 
 # Discoverable tool contracts in eager and dynamic modes

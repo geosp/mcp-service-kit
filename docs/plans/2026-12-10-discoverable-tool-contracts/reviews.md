@@ -169,3 +169,8 @@ After the fixes every Blocker and Major is fixed (K1 reopened); the review passe
 The round limit held: round 2 was the last; each fix has a test that fails when the fix is reverted (L6's isolation is exercised on the CI real-Redis job; this machine has no Redis).
 
 Round limit reached (2/2). Findings checkpoint: no implementation or test fixes applied. The engineer must decide which findings to fix, accept or contest, whether to waive the remaining review gate, or whether to authorize an additional round with a recorded reason. No third round started.
+
+## 2026-12-11 · ADR review
+Reviewed the plan's Decisions D1–D8 against in-force ADRs (none existed; `docs/adrs/` created fresh).
+Created: ADR-0001 (exact-name search ranks first, D2) · ADR-0002 (server-side output validation, innermost and always on, D3) · ADR-0003 (isError is the failure signal, envelope recommended, D4) · ADR-0004 (schema-comparison versioning, D7) · ADR-0005 (cap FastMCP below the first unchecked minor, D8).
+Not promoted: D1 (already a design rule in ARCHITECTURE), D5 and D6 (tactical test/example choices).
