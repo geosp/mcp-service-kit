@@ -8,6 +8,9 @@ base classes and you get:
 - configuration from environment variables and `.env`, via pydantic-settings
 - progressive tool discovery by default: clients find tools through `search_tools` and
   run them through `call_tool`, instead of receiving the whole catalog (see below)
+- a validated tool contract: a typed tool's output is checked against its own
+  `outputSchema` on the server, and a `search_tools` query that is exactly a tool's name
+  returns it first (see [Tool contracts](#tool-contracts))
 - hooks for an HTTP auth provider and FastMCP middleware
 - an optional Redis-backed key-value store (`[redis]` extra)
 
@@ -40,7 +43,22 @@ dependencies = [
 
 Each GitHub Release also has the built wheel attached, if you'd rather install a file.
 
-Requires Python 3.11+ and FastMCP 4.1+.
+Requires Python 3.11+ and FastMCP 4.1.3 through 4.2.x (`fastmcp>=4.1.3,<4.3`; the kit
+relies on FastMCP internals for exact-name search and output validation, so versions
+beyond the cap are untested — see [docs/CONTRACT.md](docs/CONTRACT.md)).
+
+### Upgrading from 0.3
+
+- **Breaking:** a typed tool's result that breaks its own `outputSchema` is now an error
+  result (`isError: true`, `error.code` `output_validation_failed`) in both discovery
+  modes. Eager-mode MCP SDK clients receive that error result instead of a client-side
+  `RuntimeError`. Before upgrading a server, run its tests against the release candidate
+  with the FastMCP client in eager mode, fix any schema that fails (don't remove it), and
+  clear response caches filled under 0.3. See the migration section of
+  [docs/CONTRACT.md](docs/CONTRACT.md).
+- **Breaking:** the `fastmcp` dependency is now capped below 4.3 (see above).
+- Added: exact-name search returns that tool first, `docs/CONTRACT.md` defines the
+  contract, and `examples/contract_client.py` is a tested programmatic client recipe.
 
 ### Upgrading from 0.2
 
@@ -166,7 +184,10 @@ only adds the `get_instructions` tool, the bootstrap text and a startup collisio
 No changes are needed in a service's tool handlers or `register_mcp_tools()`, and both
 transports get discovery because it is applied in `create_mcp_app()`. The model's path is
 `search_tools(query)` → `call_tool(name, arguments)`; proxied calls return exactly what a
-direct call returns, including structured content and elicitation round trips.
+direct call returns, including structured content and elicitation round trips. Since 0.4.0
+the typed results behind both paths are first validated on the server against the tool's
+own `outputSchema`, so a malformed output reaches the client as an error result (see
+[Tool contracts](#tool-contracts)).
 
 Detailed `instructions` are not sent at initialization in dynamic mode; a client that
 calls `get_instructions` receives them. Override `bootstrap_instructions()` to keep
@@ -201,6 +222,28 @@ eager.
 
 `scripts/benchmark_discovery.py` (not run in CI) compares the eager and dynamic
 initialization payload for a large catalog: `uv run scripts/benchmark_discovery.py`.
+
+## Tool contracts
+
+[docs/CONTRACT.md](docs/CONTRACT.md) defines what a program — not a model — can rely on
+when it discovers, calls and validates a kit server's tools, in both discovery modes and
+on both transports. The kit's two guarantees on top of FastMCP:
+
+- **Server-side output validation.** A typed tool (a return annotation or
+  `output_schema=`) has every plain successful result checked against its own
+  `outputSchema`, innermost, before service middleware sees it. A result missing its
+  structured content or breaking the schema arrives as `isError: true` with
+  `structuredContent.error.code == "output_validation_failed"` and the original payload in
+  `error.details` — never as a success, in either mode.
+- **Exact-name search.** A `search_tools` query that (trimmed) equals a tool's name,
+  case-sensitively, returns that tool first, so a client that knows a name always finds a
+  tool it is allowed to see — including names BM25 alone never matches, such as `q`.
+  Hidden tools (auth-restricted, disabled, app-only) stay hidden from search.
+
+Author typed tools against the contract (`-> SomeModel`, explicit `output_schema=`, or
+legacy), and call them with the tested client recipe in
+[`examples/contract_client.py`](examples/contract_client.py), which discovers, calls and
+validates `translate_text` in `examples/translation` without reading any text content.
 
 ## Authentication
 

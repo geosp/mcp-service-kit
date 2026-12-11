@@ -1,6 +1,6 @@
 ---
 title: Discoverable tool contracts in eager and dynamic modes
-status: in-progress
+status: implemented
 created: 2026-12-10
 updated: 2026-12-11
 risk: rigorous  # lightweight | standard | rigorous; see impl-plan SKILL.md, Review policy
@@ -292,7 +292,7 @@ which mx-knowledge must tolerate. There is no data, migration or server-side sta
 | --- | --- | --- | --- | --- |
 | 01 | Pin the native contract with protocol tests | R1, R3, R7, R8, R11 | done | 9/9 |
 | 02 | Validate output, rank exact names first, cap FastMCP | R2, R4, R5, R6, R10, R12 | done | 8/8 |
-| 03 | Document the contract and prepare 0.4.0 | R9 | approved | 0/7 |
+| 03 | Document the contract and prepare 0.4.0 | R9 | done | 7/7 |
 
 ## Decision log
 

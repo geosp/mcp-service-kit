@@ -425,6 +425,12 @@ async def test_disabled_and_app_only_tools_are_unreachable_through_discovery(cli
     eager_names = {tool.name for tool in await clients["eager"].list_tools()}
     assert DISABLED_TOOL not in eager_names
     assert (await clients["eager"].call_tool_mcp(DISABLED_TOOL, {"x": 1})).is_error is True
+    # The host-app path (CONTRACT.md, notes.md#a5): a *direct* tools/call of an
+    # app-only tool runs in both modes — that is how the host's own UI calls it.
+    for mode in ("eager", "dynamic"):
+        direct = await clients[mode].call_tool_mcp(APP_ONLY_TOOL, {"x": 1})
+        assert direct.is_error is False, mode
+        assert direct.structured_content == {"x": 1}, mode
 
 
 async def test_restricted_tools_follow_the_transports_auth_model(clients):

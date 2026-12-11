@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.0
+
+### Breaking
+
+- **Malformed typed output is now an error result.** A tool that declares an
+  `outputSchema` has every plain successful result validated on the server against that
+  schema, in both discovery modes, innermost (before service middleware reshapes it). A
+  result missing its `structuredContent` or breaking the schema arrives as `isError: true`
+  with `structuredContent.error.code == "output_validation_failed"` and the original
+  payload in `error.details` — never as a success. Eager-mode MCP SDK clients now get that
+  error result instead of a client-side `RuntimeError`. Run a provider's tests against the
+  release candidate with the FastMCP client in eager mode to find its failing tools, fix
+  the schema rather than removing it, and clear response caches filled under 0.3. Task
+  results and calls dispatched by hashed names are not validated; validation time is
+  outside the tool timeout. See the migration section of `docs/CONTRACT.md`.
+- **The `fastmcp` dependency is capped `>=4.1.3,<4.3`.** Exact-name search and the
+  validator rely on FastMCP internals (`_search`, its result types, `_requested_version`);
+  4.1.3 is audited and 4.2.8 passes the full suite, and CI tests the highest allowed
+  versions. Each new FastMCP minor needs the same check and a kit release before the cap
+  rises.
+
+### Added
+
+- **Exact-name search.** A `search_tools` query that equals a tool's name (trimmed,
+  case-sensitive) returns that tool first, BM25 results without it after. Names BM25
+  cannot match at all (every token shorter than two characters, such as `q`) become
+  findable; a hidden tool stays hidden because the lookup only sees the caller's catalog.
+- **`docs/CONTRACT.md`**: the tool contract for providers and programmatic clients — the
+  wire contract in both discovery modes and on both transports, authoring typed tools, the
+  client recipe, error semantics (`isError` and `error.code`, never text), visibility and
+  the stdio trust model, the versioning policy, the supported FastMCP range, and its
+  limits.
+- **`translate_text` in the translation example is typed**: it returns the
+  `TranslateResponse` model instead of a plain dict, so the example advertises an
+  `outputSchema` naming every field (with the confidence bounds) like a real provider tool.
+- **`examples/contract_client.py`**: a tested programmatic client — it detects the
+  discovery mode, finds a tool by exact name, calls it (proxied or direct) and validates
+  `structuredContent` with `jsonschema`, branching on `isError` and the error code only.
+  `tests/test_contract_client.py` runs it against the example over in-memory, Streamable
+  HTTP and stdio in both modes.
+
 ## 0.3.0
 
 ### Breaking
