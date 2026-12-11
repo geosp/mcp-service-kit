@@ -2,10 +2,10 @@
 title: Discoverable tool contracts in eager and dynamic modes
 status: in-progress
 created: 2026-12-10
-updated: 2026-12-10
+updated: 2026-12-11
 risk: rigorous  # lightweight | standard | rigorous; see impl-plan SKILL.md, Review policy
 triggers: [public-contract, security]
-design_review: { status: passed, rounds: 1, last: 2026-12-10 }
+design_review: { status: waived, rounds: 1, last: 2026-12-10 }
 approved: 2026-12-10
 adr_review: null
 ---
@@ -51,7 +51,7 @@ client ─ tools/call or call_tool ─▶ service middleware ─▶ kit validato
 - **BREAKING:** a typed tool's result that breaks its schema becomes an error result, in both
   modes. Eager-mode MCP SDK clients get `isError: true` instead of a client-side `RuntimeError`.
 - `search_tools` puts a tool whose name equals the query first.
-- `fastmcp` is capped below 4.2, and CI gains a job at the highest allowed versions (D8).
+- `fastmcp` is capped below 4.3, and CI gains a job at the highest allowed versions (D8).
 - `translate_text` in the translation example returns its typed `TranslateResponse`. A new
   `examples/contract_client.py` shows a programmatic client.
 - New `docs/CONTRACT.md`: contract, authoring, client recipe, errors, versioning, limits and
@@ -232,12 +232,12 @@ output fields are additive. Removing or renaming fields, tightening types and ad
 inputs are breaking and need a major `service_version` bump. Rejected: a kit-computed catalog
 hash (reads the whole catalog); a version field in a kit envelope (see Non-goals).
 
-### D8 · Cap FastMCP at the audited minor version
-Set `fastmcp>=4.1.3,<4.2`, because D2 and D3 rely on FastMCP internals (`_search`, its result
-types). A new CI job resolves the highest allowed versions, so a 4.1.x patch that breaks the
-contract fails in the kit before providers install it. Each new FastMCP minor needs a re-audit
-and a kit release. Rejected: no cap (providers would run FastMCP versions no kit test covered);
-an exact pin (blocks FastMCP's patch fixes).
+### D8 · Cap FastMCP below the first unchecked minor
+Set `fastmcp>=4.1.3,<4.3`: D2 and D3 rely on FastMCP internals (`_search`, its result types).
+4.1.3 is audited; 4.2.8 passes the same suite with them unchanged (notes.md#fastmcp-42-check).
+`min-deps` tests the floor and a new CI job the highest versions, so a breaking patch fails here
+first. Each new minor needs that check and a kit release. Rejected: `<4.2` (holds back 4.2.x
+users); no cap (untested versions); an exact pin (blocks patch fixes).
 
 ## Assumptions
 
@@ -291,7 +291,9 @@ which mx-knowledge must tolerate. There is no data, migration or server-side sta
 | Phase | Title | Delivers | Status | Tasks |
 | --- | --- | --- | --- | --- |
 | 01 | Pin the native contract with protocol tests | R1, R3, R7, R8, R11 | done | 9/9 |
-| 02 | Validate output, rank exact names first, cap FastMCP | R2, R4, R5, R6, R10, R12 | approved | 0/8 |
+| 02 | Validate output, rank exact names first, cap FastMCP | R2, R4, R5, R6, R10, R12 | done | 8/8 |
 | 03 | Document the contract and prepare 0.4.0 | R9 | approved | 0/7 |
 
 ## Decision log
+
+- 2026-12-10 · D8: cap `<4.2` → `<4.3`, after FastMCP 4.2.8 passed the contract suite.

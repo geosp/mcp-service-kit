@@ -2,9 +2,9 @@
 
 PROBE_KIND=collision registers a tool named call_tool, so the kit's run()
 error handling (ValueError -> exit 1) can be checked over a real subprocess
-(test_discovery.py). PROBE_KIND=contract serves the tool-contract service
-from contract_service.py instead (test_contract.py); MCP_TOOL_DISCOVERY picks
-the mode.
+(test_discovery.py). PROBE_KIND=contract serves a server from
+contract_service.py instead (test_contract.py): CONTRACT_SERVER names the
+class (ContractServer by default), and MCP_TOOL_DISCOVERY picks the mode.
 """
 
 import os
@@ -42,8 +42,9 @@ class ProbeServer(BaseMCPServer):
 if __name__ == "__main__":
     if os.environ.get("PROBE_KIND") == "contract":
         # This script runs by path, so its own directory (tests/) is on sys.path.
-        from contract_service import ContractServer, ContractService
+        import contract_service
 
-        ContractServer(BaseServerConfig(), ContractService()).run()
+        server_class = getattr(contract_service, os.environ.get("CONTRACT_SERVER", "ContractServer"))
+        server_class(BaseServerConfig(), server_class.service_class()).run()
     else:
         ProbeServer(BaseServerConfig(), ProbeService()).run()

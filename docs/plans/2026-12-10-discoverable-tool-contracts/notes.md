@@ -264,3 +264,22 @@ middleware (`response_limiting.py:131-143`, `caching.py:485-499`).
 No test covers `outputSchema`, nested or recursive schemas, embedded resources, malformed
 output, structured errors, mounted hidden tools, authorized callers, or any of this over
 stdio or HTTP.
+
+## FastMCP 4.2 check
+
+Run on 2026-12-10, when 4.2.8 was the newest FastMCP release, to decide D8's cap.
+
+- **Method:** a scratch environment synced from `uv.lock` (Python 3.13), then
+  `fastmcp==4.2.8` installed over it; `mcp` stayed at 2.3.0. The whole suite ran there,
+  phase 01's contract tests included.
+- **Result:** 114 passed, 1 skipped (the real-Redis test), the same as on 4.1.3.
+- **Internals D2 and D3 use, 4.1.3 against 4.2.8:**
+  - `BM25SearchTransform._search(tools, query)` keeps its signature. Its staleness hash now
+    covers tool names as well as their searchable text.
+  - `fastmcp.tools` exports the same `Tool`, `ToolResult` and `InputRequiredToolResult`.
+  - `server/middleware/middleware.py` changed only a `datetime` import.
+  - `_requested_version(meta)` in `server/middleware/authorization.py`, which the validator
+    reuses to look up the version a call names, is the same function in both (compared as
+    an AST on 2026-12-11; line 55 in 4.1.3, line 57 in 4.2.8).
+  - `server/server.py` differs by 844 diff lines. They weren't audited line by line; the
+    contract tests cover what the kit relies on.

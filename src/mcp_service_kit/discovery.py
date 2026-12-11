@@ -15,7 +15,7 @@ Import-light by design: this module must not import ``mcp_service_kit.cache``,
 so the package keeps importing without the optional ``[redis]`` extra.
 """
 
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Sequence
 
 from fastmcp import FastMCP
 from fastmcp.server.context import Context
@@ -35,12 +35,40 @@ RESERVED_TOOL_NAMES = frozenset({SEARCH_TOOL_NAME, CALL_TOOL_NAME})
 KIT_INSTRUCTIONS_MARKER = {"mcp-service-kit": "instructions"}
 
 
+class ExactNameSearchTransform(BM25SearchTransform):
+    """
+    BM25 tool search that returns an exactly named tool first
+
+    BM25 ranks by relevance and drops every token shorter than two characters,
+    so a client that knows a tool's name could still miss it: a tool named
+    ``q`` is never found, and a related tool whose description repeats the
+    query's words can outrank the named one. When the query, trimmed of
+    surrounding whitespace, equals a searchable tool's name (case-sensitive),
+    that tool comes first and the BM25 results follow without it, still capped
+    at ``max_results``. Any other query gets the BM25 results unchanged.
+
+    ``_search`` receives only the tools the caller may see, so this can't make
+    a hidden tool findable.
+    """
+
+    async def _search(self, tools: Sequence[Tool], query: str) -> Sequence[Tool]:
+        ranked = await super()._search(tools, query)
+        # Like BM25's own lookup, the last tool with a name is the current one.
+        exact = {tool.name: tool for tool in tools}.get(query.strip())
+        if exact is None:
+            return ranked
+        rest = [tool for tool in ranked if tool.name != exact.name]
+        return [exact, *rest][: self._max_results]
+
+
 def build_search_transform(
     max_results: int,
     always_visible: list[str],
 ) -> BM25SearchTransform:
-    """Create the BM25 search transform with the default JSON result serializer."""
-    return BM25SearchTransform(max_results=max_results, always_visible=list(always_visible))
+    """Create the exact-name-first search transform with the default JSON result serializer."""
+    return ExactNameSearchTransform(
+        max_results=max_results, always_visible=list(always_visible)
+    )
 
 
 def find_reserved_collisions(

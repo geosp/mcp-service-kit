@@ -48,13 +48,18 @@ transports (R9). The CHANGELOG is ready for the owner to tag `v0.4.0-rc1`.
   - visibility, including app-only tools and the stdio trust model (notes.md#a5);
   - the versioning policy (D7) and the supported FastMCP range (D8);
   - limits:
-    - task results are not validated;
+    - task results, and calls by a name `get_tool()` can't resolve (such as a hashed one), are
+      not validated;
     - validation time is outside the tool timeout;
     - `mask_error_details`;
-    - the mounted-server limit the README already documents;
-    - middleware that reshapes results must reshape the schema (D3);
-  - migration from 0.3: the eager-mode pre-check from Rollout & rollback, and fixing schemas
-    rather than removing them;
+    - the mounted-server limit the README already documents, and that a mounted child's own
+      middleware runs inside the validator, so result-reshaping middleware belongs on the kit
+      server;
+    - middleware that reshapes results must reshape the schema (D3), and a response limiter
+      reshapes validation error results too, dropping `error.code`;
+    - middleware added to the app after `create_mcp_app()` returns runs inside the validator;
+  - migration from 0.3: the eager-mode pre-check from Rollout & rollback, fixing schemas
+    rather than removing them, and clearing response caches filled under 0.3;
   - a "what FastMCP provides / what the kit adds" table from notes.md#audit-summary.
 - [ ] 2.2 README: add a "Tool contracts" section linking CONTRACT.md, and an "Upgrading from 0.3"
   note. Correct the discovery section's "returns exactly what a direct call returns" to mention
@@ -67,7 +72,7 @@ transports (R9). The CHANGELOG is ready for the owner to tag `v0.4.0-rc1`.
 - [ ] 3.1 Add a CHANGELOG `0.4.0` entry. Verify: every behavior change from phases 01–02 has a
   line.
   - **Breaking:** output validation (R4), including eager-mode SDK clients now receiving
-    `isError: true`, and the `fastmcp<4.2` cap (D8).
+    `isError: true`, and the `fastmcp<4.3` cap (D8).
   - **Added:** exact-name search (R2), CONTRACT.md, the typed example, and the client recipe.
 - [ ] 3.2 Run the whole suite and lint, and build the wheel. Verify: `uv run pytest`,
   `uv run ruff check` and `uv build` pass. After merge, the owner follows Rollout & rollback:

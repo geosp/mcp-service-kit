@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly, so the max-deps job meets a new upstream patch even when nobody
+  # pushes. GitHub pauses this after 60 days without repository activity.
+  schedule:
+    - cron: "17 6 * * 1"
   workflow_call:
 
 permissions:
@@ -62,6 +66,24 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0 (no moving major tag is published)
       - run: uv sync --all-extras --resolution lowest-direct
+      - run: uv run --no-sync pytest
+
+  max-deps:
+    # Tests against the highest versions pyproject.toml allows (fastmcp up to its cap), so an
+    # upstream patch that breaks the tool contract fails here before providers install it
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0 (no moving major tag is published)
+      - run: uv sync --all-extras --upgrade
       - run: uv run --no-sync pytest
 
   package:

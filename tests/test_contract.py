@@ -24,24 +24,40 @@ import pytest
 import pytest_asyncio
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
+from fastmcp.server.transforms.search import BM25SearchTransform
+from mcp.types import ElicitResult
 
 from mcp_service_kit import BaseServerConfig
 from mcp_service_kit.discovery import CALL_TOOL_NAME, SEARCH_TOOL_NAME
 
 from .contract_service import (
     APP_ONLY_TOOL,
+    DATE_DEFAULT_TOOL,
     DISABLED_TOOL,
     FAILING_TOOLS,
+    HUGE_VALUE_TOOL,
+    INPUT_REQUEST_TOOL,
+    INVALID_SCHEMA_TOOL,
     LEGACY_TOOLS,
+    LIMITED_TOOL,
+    MALFORMED_TOOL,
     MOUNTED_RESTRICTED_TOOL,
     MOUNTED_TYPED_TOOL,
     RESTRICTED_TOOL,
+    SEARCH_DISABLED_TOOL,
+    SEARCH_TOOLS,
+    SELF_REF_TOOL,
     SERVICE_NAME,
     SERVICE_VERSION,
+    SHORT_NAME_TOOL,
     STRUCTURED_ERROR_TOOL,
+    TYPED_ERROR_TOOL,
     TYPED_TOOLS,
+    UNSTRUCTURED_TOOL,
     ContractServer,
-    ContractService,
+    ReservedNameServer,
+    SearchServer,
+    ValidationServer,
 )
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -86,15 +102,23 @@ def make_server(tool_discovery: str, server_class=ContractServer, **config) -> C
         for name in [name for name in os.environ if is_kit_variable(name)]:
             patch.delenv(name)
         settings = BaseServerConfig(tool_discovery=tool_discovery, **config)
-    return server_class(settings, ContractService())
+    return server_class(settings, server_class.service_class())
 
 
-def stdio_env(tool_discovery: str) -> dict[str, str]:
-    """The test process's environment without the kit's MCP_* settings."""
+def stdio_env(tool_discovery: str, server_class=ContractServer, **config) -> dict[str, str]:
+    """The test process's environment without the kit's MCP_* settings.
+
+    The stdio script builds `server_class` from contract_service.py, and
+    `config` reaches it as the matching MCP_* variables.
+    """
     env = {k: v for k, v in os.environ.items() if not is_kit_variable(k)}
     env.update(
-        PROBE_KIND="contract", MCP_TRANSPORT="stdio", MCP_TOOL_DISCOVERY=tool_discovery
+        PROBE_KIND="contract",
+        CONTRACT_SERVER=server_class.__name__,
+        MCP_TRANSPORT="stdio",
+        MCP_TOOL_DISCOVERY=tool_discovery,
     )
+    env.update({f"MCP_{key.upper()}": str(value) for key, value in config.items()})
     return env
 
 
@@ -111,19 +135,31 @@ def asgi_transport(server: ContractServer, app, token: str | None = None):
 
 
 @asynccontextmanager
-async def connect(transport: str, tool_discovery: str, **client_kwargs):
+async def connect(
+    transport: str,
+    tool_discovery: str,
+    *,
+    server_class=ContractServer,
+    config: dict | None = None,
+    **client_kwargs,
+):
     """Yield a connected Client for one transport and discovery mode.
 
     Args:
         transport: "memory", "http" or "stdio"
         tool_discovery: "eager" or "dynamic"
+        server_class: A server class from contract_service.py
+        config: More BaseServerConfig settings, e.g. tool_search_max_results
         client_kwargs: Passed to Client, e.g. mode="legacy"
     """
+    config = config or {}
     async with AsyncExitStack() as stack:
         if transport == "memory":
-            target = make_server(tool_discovery).create_mcp_app()
+            target = make_server(tool_discovery, server_class, **config).create_mcp_app()
         elif transport == "http":
-            server = make_server(tool_discovery, transport="http", auth_enabled=False)
+            server = make_server(
+                tool_discovery, server_class, transport="http", auth_enabled=False, **config
+            )
             app = server.create_asgi_app()
             await stack.enter_async_context(app.router.lifespan_context(app))
             target = asgi_transport(server, app)
@@ -131,7 +167,7 @@ async def connect(transport: str, tool_discovery: str, **client_kwargs):
             target = StdioTransport(
                 sys.executable,
                 [str(STDIO_SERVER_SCRIPT)],
-                env=stdio_env(tool_discovery),
+                env=stdio_env(tool_discovery, server_class, **config),
                 keep_alive=False,
             )
         client = await stack.enter_async_context(
@@ -177,19 +213,32 @@ async def held_in_own_task(open_clients):
             await task
 
 
-@pytest_asyncio.fixture(scope="module", loop_scope="module", params=TRANSPORTS)
-async def clients(request):
-    """{"transport": name, "eager": Client, "dynamic": Client}, connected once per module."""
+@asynccontextmanager
+async def transport_clients(transport: str, connections: dict[str, dict]):
+    """{"transport": name, <key>: Client, ...}: one client per entry in
+    `connections`, each connected with that entry's `connect()` arguments, all
+    held in one task (see held_in_own_task)."""
 
     @asynccontextmanager
     async def open_clients():
         async with AsyncExitStack() as stack:
-            connected = {"transport": request.param}
-            for mode in MODES:
-                connected[mode] = await stack.enter_async_context(connect(request.param, mode))
+            connected = {"transport": transport}
+            for key, arguments in connections.items():
+                connected[key] = await stack.enter_async_context(connect(transport, **arguments))
             yield connected
 
     async with held_in_own_task(open_clients) as connected:
+        yield connected
+
+
+def both_modes(**arguments) -> dict[str, dict]:
+    return {mode: {"tool_discovery": mode, **arguments} for mode in MODES}
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module", params=TRANSPORTS)
+async def clients(request):
+    """{"transport": name, "eager": Client, "dynamic": Client}, connected once per module."""
+    async with transport_clients(request.param, both_modes()) as connected:
         yield connected
 
 
@@ -447,3 +496,186 @@ async def test_server_info_identifies_the_provider_release(transport, era):
         assert client.protocol_version == NEGOTIATED_VERSION[era]
         assert client.server_info.name == SERVICE_NAME
         assert client.server_info.version == SERVICE_VERSION
+
+
+# --------------------------------------------------------------------- R4–R6, R12 · output validation
+
+ASKED: list[str] = []
+
+
+async def confirm(message, response_type, params, context):
+    """Answer every input request with yes, and record that it reached the client."""
+    ASKED.append(message)
+    return ElicitResult(action="accept", content={"ok": True})
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module", params=TRANSPORTS)
+async def validation_clients(request):
+    """Like `clients`, on ValidationServer, with clients that answer input requests."""
+    arguments = both_modes(server_class=ValidationServer, elicitation_handler=confirm)
+    async with transport_clients(request.param, arguments) as connected:
+        yield connected
+
+
+async def both_ways(clients, name: str, arguments: dict | None = None) -> dict:
+    """The tool's result called by name in each mode, and proxied through call_tool.
+
+    A dynamic server hides its tools from tools/list but still runs them when
+    called by name, so that call is checked too.
+    """
+    arguments = arguments or {}
+    return {
+        "direct": await clients["eager"].call_tool_mcp(name, arguments),
+        "dynamic direct": await clients["dynamic"].call_tool_mcp(name, arguments),
+        "proxied": await proxied(clients["dynamic"], name, arguments),
+    }
+
+
+# Tool -> (the structured content it returns, the JSON path its message names)
+MALFORMED_CASES = {
+    MALFORMED_TOOL: ({"nickname": 5}, "$"),
+    UNSTRUCTURED_TOOL: (None, None),
+    INVALID_SCHEMA_TOOL: ({"x": 1}, None),
+    HUGE_VALUE_TOOL: ({"count": "x" * 10_000}, "$.count"),
+    SELF_REF_TOOL: ({"a": 1}, None),
+    DATE_DEFAULT_TOOL: ({"d": "x"}, None),
+}
+
+
+# The malformed probes return dicts that don't match their declared models on
+# purpose, and Pydantic warns while serializing them.
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
+@pytest.mark.parametrize("name", sorted(MALFORMED_CASES))
+async def test_output_that_breaks_its_schema_is_an_error_result(validation_clients, name):
+    returned, path = MALFORMED_CASES[name]
+    for way, result in (await both_ways(validation_clients, name)).items():
+        assert result.is_error is True, way
+        error = result.structured_content["error"]
+        assert error["code"] == "output_validation_failed", way
+        assert error["details"] == {"structured_content": returned}, way
+        message = error["message"]
+        assert len(message) <= 500 and f"'{name}'" in message, way
+        if path is not None:
+            assert f" at {path}:" in message, way
+        assert [block.text for block in result.content] == [message], way
+
+
+async def test_error_results_and_legacy_tools_pass_unchanged(validation_clients):
+    error = await both_ways(validation_clients, TYPED_ERROR_TOOL)
+    for way, result in error.items():
+        assert result.is_error is True, way
+        assert result.structured_content == {"error": {"code": "quota_exceeded"}}, way
+    legacy = {  # tool -> (text, structured content), as the tool produced them
+        "legacy_text": ("x=1", None),
+        "legacy_untyped": ('{"x":1}', {"x": 1}),
+    }
+    for name, (text, structured) in legacy.items():
+        for way, result in (await both_ways(validation_clients, name, {"x": 1})).items():
+            assert result.is_error is False, (name, way)
+            assert [block.text for block in result.content] == [text], (name, way)
+            assert result.structured_content == structured, (name, way)
+
+
+async def test_an_input_request_reaches_the_client_both_ways(validation_clients):
+    # The tool declares a schema, so the validator sees its input request and
+    # must pass it through rather than check it.
+    listed = {tool.name: tool for tool in await validation_clients["eager"].list_tools()}
+    assert listed[INPUT_REQUEST_TOOL].output_schema is not None
+    ASKED.clear()
+    results = await both_ways(validation_clients, INPUT_REQUEST_TOOL, {"name": "ann"})
+    assert ASKED == ["Look up ann?"] * len(results)
+    for way, result in results.items():
+        assert result.is_error is False, way
+        assert result.structured_content["name"] == "ann", way
+
+
+async def test_a_truncated_result_is_not_a_validation_failure(validation_clients):
+    # ResponseLimitingMiddleware hides the schema it can't keep, and the kit's
+    # validator runs inside it, on the tool's own output (D3).
+    listed = {tool.name: tool for tool in await validation_clients["eager"].list_tools()}
+    assert listed[LIMITED_TOOL].output_schema is None
+    for way, result in (await both_ways(validation_clients, LIMITED_TOOL)).items():
+        assert result.is_error is False, way
+        assert result.structured_content is None, way
+        (block,) = result.content
+        assert block.text.endswith("[Response truncated due to size limit]"), way
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
+async def test_a_tool_named_like_a_discovery_tool_is_checked_in_eager_mode():
+    # Eager mode has no search_tools or call_tool of its own, so a service
+    # tool may take either name, and its output is checked like any other's.
+    app = make_server("eager", ReservedNameServer).create_mcp_app()
+    async with Client(app) as client:
+        result = await client.call_tool_mcp(CALL_TOOL_NAME, {"x": 1})
+    assert result.is_error is True
+    error = result.structured_content["error"]
+    assert error["code"] == "output_validation_failed"
+    assert error["details"] == {"structured_content": {"result": "oops"}}
+
+
+# --------------------------------------------------------------------- R2 · exact-name search
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module", params=TRANSPORTS)
+async def search_clients(request):
+    """Dynamic clients on SearchServer: "default" (5 results) and "top1" (1 result)."""
+    connections = {
+        "default": {"tool_discovery": "dynamic", "server_class": SearchServer},
+        "top1": {
+            "tool_discovery": "dynamic",
+            "server_class": SearchServer,
+            "config": {"tool_search_max_results": 1},
+        },
+    }
+    async with transport_clients(request.param, connections) as connected:
+        yield connected
+
+
+async def names(client: Client, query: str) -> list[str]:
+    return [entry["name"] for entry in await search(client, query)]
+
+
+async def native_bm25_names(query: str, max_results: int) -> list[str]:
+    """What FastMCP's own BM25 search returns for SearchServer's tools."""
+    tools = await make_server("eager", SearchServer).create_mcp_app().list_tools()
+    assert sorted(tool.name for tool in tools) == sorted(SEARCH_TOOLS)
+    ranked = await BM25SearchTransform(max_results=max_results)._search(tools, query)
+    return [tool.name for tool in ranked]
+
+
+async def test_a_short_name_is_found_by_exact_search(search_clients):
+    assert await native_bm25_names(SHORT_NAME_TOOL, 5) == []
+    assert (await names(search_clients["default"], f" {SHORT_NAME_TOOL} "))[0] == SHORT_NAME_TOOL
+
+
+async def test_an_exact_name_takes_the_only_result_slot(search_clients):
+    assert await native_bm25_names("get_person", 1) != ["get_person"]
+    assert await names(search_clients["top1"], "get_person") == ["get_person"]
+
+
+async def test_an_exact_name_moves_to_the_front_of_the_bm25_order(search_clients):
+    native = await native_bm25_names("get_person", 5)
+    expected = ["get_person", *(name for name in native if name != "get_person")]
+    assert len(expected) > 2
+    assert await names(search_clients["default"], "get_person") == expected
+
+
+async def test_a_query_that_is_no_tool_name_keeps_the_bm25_order(search_clients):
+    # Names are case-sensitive, so Get_Person matches no tool exactly.
+    expected = await native_bm25_names("Get_Person", 5)
+    assert len(expected) > 1
+    assert await names(search_clients["default"], "Get_Person") == expected
+
+
+async def test_a_hidden_tools_exact_name_stays_hidden(search_clients):
+    assert SEARCH_DISABLED_TOOL not in await names(search_clients["default"], SEARCH_DISABLED_TOOL)
+
+
+async def test_every_visible_contract_tool_is_found_first_by_its_name(clients):
+    # The positive control for R8's exact-name searches: on the contract
+    # service, a visible tool's exact name ranks it first, so a hidden tool
+    # missing from its own name's results is really hidden, not outranked.
+    eager = {tool.name for tool in await clients["eager"].list_tools()}
+    for name in sorted(eager - {APP_ONLY_TOOL}):
+        assert (await names(clients["dynamic"], name))[0] == name, name
