@@ -20,7 +20,7 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import Middleware
 from starlette.types import ASGIApp
 
-from . import discovery
+from . import discovery, validation
 from .config import BaseServerConfig
 
 # Get module logger
@@ -261,6 +261,20 @@ class BaseMCPServer(abc.ABC):
 
         # Register service tools
         self.service.register_mcp_tools(mcp)
+
+        # Check each typed tool's own output against its own outputSchema.
+        # Added after the service's tools and any middleware it added, so it is
+        # last in the list and therefore innermost: it sees what the tool
+        # returned before any service middleware reshapes the result. Middleware
+        # added to the app after this method returns (by a subclass, say) lands
+        # inside it, so the validator checks that middleware's output instead.
+        # Only dynamic mode has the discovery tools to skip; in eager mode a
+        # service tool may use their names and is checked like any other.
+        mcp.add_middleware(
+            validation.OutputValidationMiddleware(
+                skip_tools=discovery.RESERVED_TOOL_NAMES if dynamic else ()
+            )
+        )
 
         if dynamic:
             mcp.add_transform(transform)

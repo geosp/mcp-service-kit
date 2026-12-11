@@ -5,12 +5,11 @@ Provides the translate_text tool for AI assistants.
 """
 
 import logging
-from typing import Any, Dict
 
 from fastmcp import FastMCP
 
 from ...translation_service import TranslationService
-from .models import TranslateRequest
+from .models import TranslateRequest, TranslateResponse
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +23,7 @@ def register_tool(mcp: FastMCP, translation_service: TranslationService) -> None
         translation_service: TranslationService instance for translations
     """
     @mcp.tool()
-    async def translate_text(text: str, target_language: str, source_language: str = "auto") -> Dict[str, Any]:
+    async def translate_text(text: str, target_language: str, source_language: str = "auto") -> TranslateResponse:
         """
         Translate text from one language to another
 
@@ -56,7 +55,7 @@ def register_tool(mcp: FastMCP, translation_service: TranslationService) -> None
                 Examples: "en", "es", "fr", or "auto"
 
         Returns:
-            dict: Translation result containing:
+            TranslateResponse: The typed result, validated against its outputSchema:
                 - original_text: The input text
                 - translated_text: The translated text
                 - source_language: Source language code
@@ -98,7 +97,7 @@ def register_tool(mcp: FastMCP, translation_service: TranslationService) -> None
             )
 
             logger.info(f"Translation completed: {target_language}")
-            return result
+            return TranslateResponse.model_validate(result)
 
         except ValueError as e:
             logger.warning(f"Translation validation error: {e}")

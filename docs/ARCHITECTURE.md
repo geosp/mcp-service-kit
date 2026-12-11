@@ -101,10 +101,19 @@ flowchart LR
     auth{{"auth provider<br/>(see below)"}} --> app
     app["FastMCP(name, version,<br/>instructions, auth, middleware)"]
     svc["service.register_mcp_tools(mcp)"] --> app
-    app --> stdio["run(transport='stdio')"]
-    app --> http["run(transport='http')<br/>serves /mcp"]
-    app --> asgi["create_asgi_app()<br/>for uvicorn / gunicorn"]
+    app --> validator["mcp.add_middleware(<br/>OutputValidationMiddleware)<br/>last = innermost"]
+    validator --> stdio["run(transport='stdio')"]
+    validator --> http["run(transport='http')<br/>serves /mcp"]
+    validator --> asgi["create_asgi_app()<br/>for uvicorn / gunicorn"]
 ```
+
+`create_mcp_app()` runs in a fixed order: the `FastMCP` constructor takes
+`create_middleware()` (FastMCP applies list order outermost-first), then the kit's
+`get_instructions` tool (dynamic mode with instructions), then
+`service.register_mcp_tools(mcp)`, then the output validator, added last with
+`add_middleware()` — so it sits innermost, closest to the tool. Dynamic mode finally adds
+the search transform. Middleware a subclass adds to the app after `create_mcp_app()`
+returns lands inside the validator.
 
 ### Auth decision
 
@@ -133,17 +142,24 @@ doesn't affect local runs.
 
 ### Tool discovery
 
-`MCP_TOOL_DISCOVERY=dynamic` (the default) wraps the registered catalog with FastMCP's
-native `BM25SearchTransform` — discovery and dispatch stay FastMCP's job. The kit only
-adds three things, all inside `create_mcp_app()`, so stdio, HTTP and `create_asgi_app()`
-all behave the same:
+`MCP_TOOL_DISCOVERY=dynamic` (the default) wraps the registered catalog with the kit's
+`ExactNameSearchTransform`, a small subclass of FastMCP's native `BM25SearchTransform` —
+discovery and dispatch stay FastMCP's job, with one ranking rule added. Everything below
+happens inside `create_mcp_app()`, so stdio, HTTP and `create_asgi_app()` all behave the
+same:
 
 ```mermaid
 flowchart LR
     reg["service.register_mcp_tools(mcp)"] --> add
-    kit["get_instructions tool<br/>(when instructions exist, pinned)"] --> add["mcp.add_transform(BM25SearchTransform)"]
+    kit["get_instructions tool<br/>(when instructions exist, pinned)"] --> add["mcp.add_transform(ExactNameSearchTransform)<br/>BM25 + exact name first"]
     add --> clients["clients see:<br/>search_tools · call_tool<br/>(+ get_instructions)"]
 ```
+
+- **Exact-name first.** When a query (trimmed) equals a searchable tool's name,
+  case-sensitively, that tool comes first and the BM25 results follow without it, still
+  capped at `max_results`. `_search` only ever receives the tools the caller may see, so
+  this cannot widen visibility. Without it BM25's ranking is a heuristic that misses
+  short names entirely (`q`).
 
 - **`get_instructions`.** A pinned tool that returns `instructions`, registered before the
   transform so it stays visible and callable, and annotated read-only/idempotent so
@@ -166,6 +182,27 @@ flowchart LR
 
 `MCP_TOOL_DISCOVERY=eager` skips all of it: today's behavior, full catalog and detailed
 instructions on connect.
+
+### Output validation
+
+FastMCP never checks a tool's `structuredContent` against the `outputSchema` it
+advertises, and in dynamic mode an SDK client can't check a proxied result either. So
+after `register_mcp_tools()` the factory adds `OutputValidationMiddleware` last —
+innermost, next to the tool — in **both** discovery modes:
+
+- It checks a plain successful result of a tool that declares an `outputSchema` against
+  that schema, the way the MCP SDK client does, in a worker thread. A result that is
+  missing its structured content or breaks the schema is **returned** as an error result
+  (`error.code` `output_validation_failed`, the original payload in `error.details`) —
+  never raised, because a raised error inside the proxy degrades to text.
+- Innermost is what makes it check the tool's *own* output against the schema the client
+  was shown, before service middleware reshapes the result. Service middleware added
+  inside `register_mcp_tools()` sits outside it; middleware added to the app after
+  `create_mcp_app()` returns sits inside it.
+- Pass-throughs: legacy tools, error results, input requests, task acknowledgements, and
+  — dynamic mode only — the reserved `search_tools` / `call_tool` names.
+
+The client-facing rules are in [CONTRACT.md](CONTRACT.md).
 
 ## Configuration
 
