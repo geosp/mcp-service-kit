@@ -3,7 +3,7 @@ phase: 3
 title: Document the contract and prepare 0.4.0
 status: done
 branch: feat/3-discoverable-tool-contracts
-base: de08284a340cddab42fccfa21e90a4ca18b3c8b4
+base: f016b68e98ea2bbbd953ed46536d2ea895f14dc7
 delivers: [R9]
 design_review: { status: passed, rounds: 1, last: 2026-12-10 }
 approved: 2026-12-10

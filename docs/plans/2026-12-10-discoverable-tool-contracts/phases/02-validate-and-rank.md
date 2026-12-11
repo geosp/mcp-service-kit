@@ -3,7 +3,7 @@ phase: 2
 title: Validate output, rank exact names first, cap FastMCP
 status: done
 branch: feat/3-discoverable-tool-contracts
-base: 8f92a190e7735e81c306fa2b593c77c388e34913
+base: 1acaca2c0b0c4a6067953141a0f1b956d45cc8c7
 delivers: [R2, R4, R5, R6, R10, R12]
 design_review: { status: waived, rounds: 1, last: 2026-12-10 }
 approved: 2026-12-10

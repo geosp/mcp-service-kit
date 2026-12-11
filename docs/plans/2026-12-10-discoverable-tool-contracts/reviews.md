@@ -174,3 +174,6 @@ Round limit reached (2/2). Findings checkpoint: no implementation or test fixes 
 Reviewed the plan's Decisions D1–D8 against in-force ADRs (none existed; `docs/adrs/` created fresh).
 Created: ADR-0001 (exact-name search ranks first, D2) · ADR-0002 (server-side output validation, innermost and always on, D3) · ADR-0003 (isError is the failure signal, envelope recommended, D4) · ADR-0004 (schema-comparison versioning, D7) · ADR-0005 (cap FastMCP below the first unchecked minor, D8).
 Not promoted: D1 (already a design rule in ARCHITECTURE), D5 and D6 (tactical test/example choices).
+
+## 2026-12-11 · commit rewrite (message-only)
+The PR branch's first two commits carried a `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` trailer, which GitHub renders as a Claude co-author contributor. At the engineer's request the four branch commits were rewritten with message-only changes (trees byte-identical; author and committer unchanged): 8f92a19→1acaca2, de08284→f016b68, e299aba→de7df0e, 1b25f5c→99a4b33. This log's earlier "Diff base" lines name the pre-rewrite SHAs and stay as recorded; the phase frontmatter `base:` fields now name the rewritten ones. No third round or re-verification was triggered: the reviewed content did not change.
