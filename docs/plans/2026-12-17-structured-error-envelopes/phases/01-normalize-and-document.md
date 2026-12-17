@@ -1,7 +1,7 @@
 ---
 phase: 1
 title: Normalize framework tool failures and document them
-status: impl-reviewed
+status: done
 branch: feat/5-structured-error-envelopes
 base: a90a076f83bff1ff1390afca984d27df0310e3fb
 delivers: [R1, R2, R3, R4, R5, R6, R7, R8, R9]
@@ -75,7 +75,7 @@ shapes and protocol errors remain compatible.
 - [x] 3.4 Run repository gates: `uv run ruff check`, `uv run pytest`, wheel build and clean-venv
   import without `[redis]`, and record exact counts/results in the plan reports (R1-R9).
   Verify: all commands exit 0.
-- [ ] 3.5 Commit the branch, push it, and open a pull request referencing issue #5 (do not
+- [x] 3.5 Commit the branch, push it, and open a pull request referencing issue #5 (do not
   merge). Verify: PR body references #5, includes verification results and review status.
 
 ## Rollout

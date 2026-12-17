@@ -1,13 +1,13 @@
 ---
 title: Structured error envelopes for framework tool failures
-status: approved
+status: closed
 created: 2026-12-17
 updated: 2026-12-17
 risk: rigorous
 triggers: [architecture, public-contract, security, migration]
 design_review: { status: passed, rounds: 1, last: 2026-12-17 }
 approved: 2026-12-17
-adr_review: null
+adr_review: 2026-12-17
 ---
 
 # Structured error envelopes for framework tool failures

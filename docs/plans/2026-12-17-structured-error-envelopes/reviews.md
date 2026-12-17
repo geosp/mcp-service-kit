@@ -85,3 +85,14 @@ Mechanical check: 0 errors, 0 warnings; tasks 1.1-3.2, 3.4 ticked; 3.3 (ADR at c
 | 29 | Nit | scope | Auth-hidden dynamic-direct path not tested | fixed: restricted tests call dynamic direct as well as eager direct and proxy and assert unknown_tool |
 | 30 | Nit | scope | ADR-0006 deferred to close | fixed at close: ADR-0006 created and ADR review recorded (task 3.3); ADR-0003 not edited |
 | 31 | Nit | contract, scope | Plan/notes needed to record explicit cause and AuthMiddleware resolution | fixed: notes D3/D4 and plan R2/R3/R6 updated; Decision log records clarification |
+
+After the fixes every Blocker and Major from round 1 is fixed or accepted with a documented reason. The optional second round was skipped because each finding has a regression test or an explicit accepted rationale, and the full suite plus max-deps suite stayed green.
+
+## 2026-12-17 · done · phase 01
+Verification recorded in `reports/verification.md`: ruff clean; 283 passed, 1 skipped on FastMCP 4.1.3; wheel build, clean wheel import without `[redis]`, `uv lock --check`, and 283 passed/1 skipped on the FastMCP 4.2.10 max-deps environment. Pull request: https://github.com/geosp/mcp-service-kit/pull/6.
+
+## 2026-12-17 · ADR review
+Reviewed the implemented decisions D1–D6 against in-force ADRs:
+- ADR-0006 created (`docs/adrs/0006-framework-failures-use-structured-error-codes.md`), superseding ADR-0003's text-only-failure clause while preserving its `isError`-first rule and provider-code ownership. ADR-0003 was not edited.
+- ADR-0001 (exact-name search), ADR-0002 (output validation innermost), ADR-0004 (minor-means-breaking versioning; 0.4.1 remains an additive patch), and ADR-0005 (FastMCP cap) remain in force unchanged; ADR-0006 records the additional audited FastMCP exception classes and `get_http_status_code`/`is_timeout_error` utilities.
+- Not promoted: D1/D2/D3/D4/D5 details are implementation rules under the existing CONTRACT/ARCHITECTURE and ADR-0006.
