@@ -11,9 +11,11 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
-    # Capped below the first FastMCP minor no kit test covers: output validation and
-    # exact-name search rely on FastMCP internals (_search, _requested_version, its
-    # result types).
+    # Capped below the first FastMCP minor no kit test covers: output validation,
+    # error normalization and exact-name search rely on FastMCP internals (_search,
+    # _requested_version, its result types) and exception classes/utilities
+    # (fastmcp.exceptions, fastmcp.utilities.exceptions.get_http_status_code and
+    # is_timeout_error).
     "fastmcp>=4.1.3,<4.3",
     # Output validation imports these directly; mcp and jsonschema already require them.
     "jsonschema>=4.20",

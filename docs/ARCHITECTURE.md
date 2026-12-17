@@ -99,6 +99,7 @@ with safe defaults, so a subclass only overrides what it needs.
 flowchart LR
     hooks["service_version<br/>instructions · bootstrap_instructions()<br/>create_middleware()"] --> app
     auth{{"auth provider<br/>(see below)"}} --> app
+    norm["ErrorNormalizationMiddleware<br/>first = outermost"] --> app
     app["FastMCP(name, version,<br/>instructions, auth, middleware)"]
     svc["service.register_mcp_tools(mcp)"] --> app
     app --> validator["mcp.add_middleware(<br/>OutputValidationMiddleware)<br/>last = innermost"]
@@ -107,13 +108,13 @@ flowchart LR
     validator --> asgi["create_asgi_app()<br/>for uvicorn / gunicorn"]
 ```
 
-`create_mcp_app()` runs in a fixed order: the `FastMCP` constructor takes
-`create_middleware()` (FastMCP applies list order outermost-first), then the kit's
-`get_instructions` tool (dynamic mode with instructions), then
-`service.register_mcp_tools(mcp)`, then the output validator, added last with
-`add_middleware()` — so it sits innermost, closest to the tool. Dynamic mode finally adds
-the search transform. Middleware a subclass adds to the app after `create_mcp_app()`
-returns lands inside the validator.
+`create_mcp_app()` runs in a fixed order: the `FastMCP` constructor takes the kit's
+`ErrorNormalizationMiddleware` first (outermost), then `create_middleware()` (FastMCP applies
+list order outermost-first), then the kit's `get_instructions` tool (dynamic mode with
+instructions), then `service.register_mcp_tools(mcp)`, then the output validator, added last
+with `add_middleware()` — so it sits innermost, closest to the tool. Dynamic mode finally adds
+the search transform. Middleware a subclass adds to the app after `create_mcp_app()` returns
+lands inside the validator and normalizer.
 
 ### Auth decision
 
@@ -182,6 +183,30 @@ flowchart LR
 
 `MCP_TOOL_DISCOVERY=eager` skips all of it: today's behavior, full catalog and detailed
 instructions on connect.
+
+### Error normalization
+
+FastMCP turns framework failures into text-only `isError: true` results. Since 0.4.1 the
+factory adds `ErrorNormalizationMiddleware` first in the middleware list, so it is outermost
+and sees exceptions from both the tool core and service middleware:
+
+- It catches raised exceptions (except protocol-level `MCPError`, which is re-raised) and
+  returns the same `{"error": {"code", "message", "details"?}}` envelope as output validation,
+  with stable codes `invalid_arguments`, `unknown_tool`, `internal_error`, `tool_error` and
+  `authorization_error`.
+- Classification uses exception types and cause chains (`ValidationError` →
+  `invalid_arguments`, `NotFoundError`/`DisabledError` → `unknown_tool`, unchained/safe
+  `ToolError` → `tool_error`, `AuthorizationError` → `authorization_error`, everything else →
+  `internal_error`). It never matches message text and never copies exception text to clients.
+- `invalid_arguments` details contain only top-level field names and kit-owned safe messages;
+  raw inputs, Pydantic URLs and custom validator messages are discarded. A fail-safe fallback
+  returns a generic `internal_error` if normalization itself fails.
+- Returned values pass through untouched: provider structured/text-only error results, success
+  object `structuredContent`, input requests and non-`ToolResult` values are never wrapped or
+  validated against a success schema. Kit logs record tool name, code and exception class
+  names only.
+
+The client-facing rules are in [CONTRACT.md](CONTRACT.md#errors).
 
 ### Output validation
 

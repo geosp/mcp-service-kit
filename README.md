@@ -25,27 +25,41 @@ The package isn't on PyPI yet. Install a tagged release straight from GitHub
 
 ```bash
 # core
-pip install "mcp-service-kit @ git+https://github.com/geosp/mcp-service-kit@v0.3.0"
+pip install "mcp-service-kit @ git+https://github.com/geosp/mcp-service-kit@v0.4.1"
 # with create_redis_store()
-pip install "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.3.0"
+pip install "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.4.1"
 
 # with uv (records the exact commit in uv.lock)
-uv add "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit" --tag v0.3.0
+uv add "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit" --tag v0.4.1
 ```
 
 To depend on it from another project, pin the tag in `pyproject.toml`:
 
 ```toml
 dependencies = [
-    "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.3.0",
+    "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.4.1",
 ]
 ```
 
 Each GitHub Release also has the built wheel attached, if you'd rather install a file.
 
 Requires Python 3.11+ and FastMCP 4.1.3 through 4.2.x (`fastmcp>=4.1.3,<4.3`; the kit
-relies on FastMCP internals for exact-name search and output validation, so versions
+relies on FastMCP internals for exact-name search, output validation and framework error normalization, so versions
 beyond the cap are untested — see [docs/CONTRACT.md](docs/CONTRACT.md)).
+
+### Upgrading from 0.4
+
+- **Added (no breaking change):** framework-level tool failures now return
+  `isError: true` with a structured envelope, `structuredContent.error.code` being
+  `invalid_arguments`, `unknown_tool`, `internal_error`, `tool_error` or
+  `authorization_error` (see [docs/CONTRACT.md](docs/CONTRACT.md#errors)). Provider
+  error results and `output_validation_failed` keep their existing codes and structured
+  content; protocol-level failures stay JSON-RPC/HTTP errors. Messages are bounded and
+  sanitized (no raw input values, tracebacks or internal exception text; explicit safe
+  provider `ToolError` messages remain bounded provider text); error text was never part
+  of the contract, so branch on `isError` and `error.code`. Clients should keep tolerating
+  an absent code until every provider server they call is on 0.4.1+. Release order: kit
+  `0.4.1`, then provider servers, then clients. No cache flush or data migration is needed.
 
 ### Upgrading from 0.3
 
@@ -227,7 +241,7 @@ initialization payload for a large catalog: `uv run scripts/benchmark_discovery.
 
 [docs/CONTRACT.md](docs/CONTRACT.md) defines what a program — not a model — can rely on
 when it discovers, calls and validates a kit server's tools, in both discovery modes and
-on both transports. The kit's two guarantees on top of FastMCP:
+on both transports. The kit's guarantees on top of FastMCP:
 
 - **Server-side output validation.** A typed tool (a return annotation or
   `output_schema=`) has every plain successful result checked against its own
@@ -239,6 +253,10 @@ on both transports. The kit's two guarantees on top of FastMCP:
   case-sensitively, returns that tool first, so a client that knows a name always finds a
   tool it is allowed to see — including names BM25 alone never matches, such as `q`.
   Hidden tools (auth-restricted, disabled, app-only) stay hidden from search.
+- **Structured framework errors.** Invalid arguments, unknown tools, authorization
+  middleware refusals, provider `ToolError` raises and unexpected failures now carry the
+  kit error envelope with stable codes and sanitized messages, while provider-returned
+  errors and protocol errors keep their existing behavior.
 
 Author typed tools against the contract (`-> SomeModel`, explicit `output_schema=`, or
 legacy), and call them with the tested client recipe in

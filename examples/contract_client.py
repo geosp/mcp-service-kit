@@ -43,12 +43,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 class ContractError(RuntimeError):
     """A tool call came back as an error result.
 
-    `code` holds `structuredContent.error.code` when the server sent one (the
-    kit's own failure is `output_validation_failed`), and None for FastMCP's
-    text-only failures — unknown tool, invalid arguments, a raised exception.
+    `code` holds `structuredContent.error.code` when the server sent one:
+    `invalid_arguments`, `unknown_tool`, `internal_error`, `tool_error`,
+    `authorization_error` from a kit 0.4.1+ server, `output_validation_failed`
+    from a typed tool's output check, or a provider's own code. It is None only
+    for a foreign or older server that sent no structured error envelope.
     `details` holds `structuredContent.error.details` when present: for
     `output_validation_failed` it carries the original payload, which the
-    client reconciles instead of retrying (the tool already ran).
+    client reconciles instead of retrying (the tool already ran); for
+    `invalid_arguments` it lists sanitized field paths and messages.
     Branch on the code, never on the text: the text differs between discovery
     modes and is not part of the contract.
     """

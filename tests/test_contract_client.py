@@ -29,12 +29,22 @@ from examples.translation.server import TranslationMCPServer, create_translation
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 
+from mcp_service_kit.errors import (
+    INTERNAL_ERROR,
+    INVALID_ARGUMENTS,
+    TOOL_ERROR,
+    UNKNOWN_TOOL,
+)
+
 from .contract_service import MALFORMED_TOOL, ValidationServer
 from .test_contract import (
     CLIENT_TIMEOUTS,
     asgi_transport,
     is_kit_variable,
     proxied,
+)
+from .test_contract import (
+    connect as connect_contract,
 )
 from .test_contract import (
     make_server as make_contract_server,
@@ -264,3 +274,52 @@ async def test_cli_exits_with_a_line_not_a_traceback(monkeypatch, capsys, failur
     monkeypatch.setattr(contract_client, "run_contract", failing)
     assert await contract_client._amain("http://test/mcp") == 1
     assert capsys.readouterr().out.startswith(line)
+
+
+@pytest.mark.parametrize("tool_discovery", MODES)
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_recipe_reports_invalid_arguments_code(transport, tool_discovery):
+    async with connect(transport, tool_discovery) as client:
+        with pytest.raises(ContractError) as raised:
+            await run_contract(client, TOOL_NAME, {"text": "Hello world"})
+    assert raised.value.code == INVALID_ARGUMENTS
+    assert raised.value.details["errors"][0]["field"] == "target_language"
+
+
+@pytest.mark.parametrize("tool_discovery", MODES)
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_recipe_reports_framework_error_codes(transport, tool_discovery):
+    async with connect_contract(
+        transport, tool_discovery, server_class=ValidationServer
+    ) as client:
+        for tool, code in [("crash", INTERNAL_ERROR), ("tool_error", TOOL_ERROR)]:
+            with pytest.raises(ContractError) as raised:
+                await run_contract(client, tool, {})
+            assert raised.value.code == code, tool
+
+
+@pytest.mark.parametrize("tool_discovery", MODES)
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_recipe_reports_unknown_tool_code(transport, tool_discovery, monkeypatch):
+    async with connect_contract(
+        transport, tool_discovery, server_class=ValidationServer
+    ) as client:
+        original = client.call_tool_mcp
+
+        async def redirected(name, arguments, **kwargs):
+            if name == CALL_TOOL_NAME:
+                arguments = {
+                    "name": "gone",
+                    "arguments": arguments.get("arguments", {})
+                    if isinstance(arguments, dict)
+                    else {},
+                }
+            elif name == "get_person":
+                name = "gone"
+            return await original(name, arguments, **kwargs)
+
+        monkeypatch.setattr(client, "call_tool_mcp", redirected)
+        with pytest.raises(ContractError) as raised:
+            await run_contract(client, "get_person", {"name": "ann"})
+    assert raised.value.code == UNKNOWN_TOOL
+    assert raised.value.details is None

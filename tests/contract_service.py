@@ -7,15 +7,16 @@ it imports only installed packages: no conftest, no relative imports.
 """
 
 import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastmcp import Context, FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import InsufficientScopeError, ToolError
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.middleware import Middleware
 from fastmcp.server.middleware.response_limiting import ResponseLimitingMiddleware
 from fastmcp.tools import Tool, ToolResult
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     ElicitRequest,
     ElicitRequestFormParams,
@@ -24,7 +25,8 @@ from mcp.types import (
     TextContent,
     TextResourceContents,
 )
-from pydantic import BaseModel
+from mcp_types.jsonrpc import MISSING_REQUIRED_CLIENT_CAPABILITY
+from pydantic import AfterValidator, BaseModel
 
 from mcp_service_kit import BaseMCPServer, BaseService
 from mcp_service_kit.discovery import CALL_TOOL_NAME
@@ -35,7 +37,7 @@ SERVICE_VERSION = "1.4.0"
 # Every model-visible tool an anonymous client may see, by contract role.
 TYPED_TOOLS = ["get_person", "list_people", "tree", "get_pair", "count_things", "maybe_person"]
 LEGACY_TOOLS = ["legacy_text", "legacy_untyped", "with_resource"]
-FAILING_TOOLS = ["tool_error", "crash"]
+FAILING_TOOLS = ["tool_error", "crash", "validated_tool"]
 STRUCTURED_ERROR_TOOL = "structured_error"
 MOUNTED_TYPED_TOOL = "sub_mounted_page"
 
@@ -104,6 +106,13 @@ class Pair(BaseModel):
 
 def needs_admin(ctx) -> bool:
     return bool(ctx.token and ADMIN_SCOPE in ctx.token.scopes)
+
+
+def reject_with_input(value: str) -> str:
+    raise ValueError(f"bad value secret-wire-{value}")
+
+
+VALIDATED_TOOL = "validated_tool"
 
 
 def build_mounted_server() -> FastMCP:
@@ -197,6 +206,11 @@ class ContractService(BaseService):
             raise RuntimeError("unexpected internal failure")
 
         @mcp.tool()
+        def validated_tool(value: Annotated[str, AfterValidator(reject_with_input)]) -> str:
+            """Reject a value with a custom validator message containing the input"""
+            return value
+
+        @mcp.tool()
         def structured_error() -> ToolResult:
             """Fail with a structured error result"""
             return ToolResult(
@@ -204,6 +218,7 @@ class ContractService(BaseService):
                 structured_content={
                     "error": {"code": "quota_exceeded", "message": "quota exceeded"}
                 },
+                meta={"provider": {"trace_id": "abc123"}},
                 is_error=True,
             )
 
@@ -399,3 +414,50 @@ class SearchServer(ContractServer):
 
 class ReservedNameServer(ContractServer):
     service_class = ReservedNameService
+
+
+class FrameworkFailingMiddleware(Middleware):
+    """Raises on two ordinary tools to exercise service-middleware failures."""
+
+    async def on_call_tool(self, context, call_next):
+        name = context.message.name
+        if name == "get_pair":
+            raise RuntimeError("middleware-secret=abc123")
+        if name == "tree":
+            raise InsufficientScopeError(["admin"])
+        return await call_next(context)
+
+
+class MiddlewareFailureServer(ContractServer):
+    """ContractServer with middleware that limits results and raises on two tools."""
+
+    def create_middleware(self) -> list[Middleware]:
+        # The response limiter is outside the failing middleware; the kit's
+        # outermost error normalizer still produces untruncated error results.
+        return [
+            ResponseLimitingMiddleware(max_size=10, tools=["get_pair", "tree"]),
+            FrameworkFailingMiddleware(),
+        ]
+
+
+class ProtocolService(BaseService):
+    """A tool that raises a protocol-level capability error (R7)."""
+
+    def initialize(self) -> None:
+        pass
+
+    def get_service_name(self) -> str:
+        return "protocol"
+
+    def register_mcp_tools(self, mcp: FastMCP) -> None:
+        @mcp.tool()
+        def missing_capability() -> str:
+            """Require a client capability the caller did not declare"""
+            raise MCPError(
+                code=MISSING_REQUIRED_CLIENT_CAPABILITY,
+                message="client lacks the required capability",
+            )
+
+
+class ProtocolServer(ContractServer):
+    service_class = ProtocolService
