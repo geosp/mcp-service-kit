@@ -45,11 +45,12 @@ For a kit-built server:
 | `inputSchema` / `outputSchema` discovery, the same entry dict in `tools/list` and `search_tools` | FastMCP |
 | Nested, recursive, wrapped-scalar and mounted-server schemas | FastMCP |
 | Proxied call results identical to direct ones | FastMCP |
-| Tool failures as `isError` results | FastMCP (text-only; see Errors) |
+| Tool failures as `isError` results | FastMCP (the kit normalizes framework failures since 0.4.1; see Errors) |
 | Hidden tools absent from search and refused by `call_tool` | FastMCP |
 | `serverInfo` carrying name and version | FastMCP (the kit sends `service_version`) |
 | Server-side validation of typed tools' output, always on | **the kit** |
 | The `output_validation_failed` error result | **the kit** |
+| Structured framework error envelopes (`invalid_arguments`, `unknown_tool`, `internal_error`, `tool_error`, `authorization_error`) | **the kit** |
 | Exact-name search returns that tool first | **the kit** |
 
 ## Authoring typed tools
@@ -182,17 +183,16 @@ Rules that make this work in both modes:
 ## Errors
 
 **Error results versus JSON-RPC errors.** `isError: true` means the tool call failed. A
-JSON-RPC error means a protocol or transport failure instead — a malformed request, an
-HTTP auth rejection, a timeout — and FastMCP clients surface those as exceptions, not as
-results.
+JSON-RPC error means a protocol or transport failure instead — a malformed request or JSON-RPC
+message, invalid `tools/call` params, an HTTP auth rejection, a transport timeout, or a
+protocol error such as a missing required client capability (`MCPError`). FastMCP clients surface those as
+exceptions, not as results. The kit's normalizer re-raises `MCPError` unchanged and only ever
+turns raised *tool* exceptions into error results; malformed protocol messages and HTTP auth
+failures stay protocol errors.
 
-**FastMCP's own failures are text-only.** A raised `ToolError`, a raised exception,
-invalid arguments and unknown names all come back as `isError: true` with a text block and
-no `structuredContent`. The text differs between the paths — a proxied call prefixes it
-(`Error calling tool 'call_tool': Unknown tool: 'x'`) — so it is not part of the contract
-and must not be parsed.
-
-**The kit's validation failure.** A result that breaks its schema becomes:
+**Framework error envelopes (0.4.1+).** Framework-level tool failures — argument validation,
+unknown or hidden dispatch, authorization middleware, a raised `ToolError`, and uncaught
+exceptions — return `isError: true` with this envelope in `structuredContent`:
 
 ```json
 {
@@ -200,35 +200,85 @@ and must not be parsed.
   "content": [{"type": "text", "text": "<the message>"}],
   "structuredContent": {
     "error": {
-      "code": "output_validation_failed",
-      "message": "Tool 'get_person' returned structured content that breaks its outputSchema at $.nickname: …",
-      "details": {"structured_content": {"nickname": 5}}
+      "code": "invalid_arguments",
+      "message": "Invalid arguments for tool 'reserve': seats: Input should be a valid integer",
+      "details": {"tool": "reserve", "errors": [{"field": "seats", "type": "int_parsing", "message": "Input should be a valid integer"}]}
     }
   }
 }
 ```
 
-- `message` names the tool and the failing JSON path, is capped at 500 characters, and is
-  repeated as the text block. When a very long detail makes the cap bite, the prefix with
-  the tool and path survives and the full payload stays in `details`.
-- `details.structured_content` is what the tool actually returned (or `null` when it sent
-  no structured content). The tool **already ran**, so its side effects happened: do not
-  retry blindly — reconcile with the saved payload (a job id, for example) and report the
-  provider's bug. A tool that declares a broken schema fails this way on every call.
-- FastMCP's `wrap_result` meta flag is dropped from the error result's `_meta`, even when
-  the tool's successful results are wrapped; the error result itself is never wrapped.
+The message is repeated as the text block and capped at 500 characters. `details` is present
+only when a code defines it. The stable codes are:
 
-**Provider failures should carry the same shape.** The kit recommends
-`{"error": {"code": …, "message": …, "details": {…}?}}` inside `structuredContent` of an
-error result — the kit's own failure uses it — but a provider may use its own codes;
-`isError` is the only required signal.
+| Code | When | Details |
+| --- | --- | --- |
+| `invalid_arguments` | Missing/invalid arguments to any tool, malformed `call_tool` proxy arguments, or `search_tools`/`call_tool` passed as a proxy target | `tool` and up to 20 `errors`; each has `type`, `message` (kit safe label) and `field` only when the first location is a declared top-level parameter (64 chars max); unexpected top-level argument keys are never copied |
+| `unknown_tool` | Missing, disabled, auth-hidden or app-only tool as discovery/proxy refuses it, including `AuthMiddleware`'s ambiguous not-found/not-authorized refusal when the tool does not resolve for the caller; all direct/proxy paths use the same envelope | none; the fixed message is `Unknown tool` and does not echo the requested name or reveal whether the tool exists |
+| `tool_error` | A provider raises FastMCP `ToolError` with no cause, or FastMCP raises its fixed safe 429/upstream-timeout chained `ToolError` | none; provider message is bounded and repeated in the text block |
+| `authorization_error` | Authorization middleware denies a resolvable tool (scope/permission failure, e.g. `AuthMiddleware`/`AuthorizationError`/`InsufficientScopeError`) | none; the tool-independent message is bounded (`Authorization failed` or `Insufficient scope: Required: ...` with server-chosen scopes) |
+| `internal_error` | Any other exception from a tool or service middleware, including wrapped/chained exceptions and a tool `timeout=` expiry | none; message names the tool and says it failed internally, never the exception text, traceback, upstream body or credentials |
+| `output_validation_failed` | A typed tool's output breaks its `outputSchema` (existing 0.4.0 behavior) | `structured_content`: the tool's original payload, unchanged |
 
-**Pass-through rules.** The validator never touches: legacy tools (no `outputSchema`);
-error results (`isError` is already true) — so a typed tool that returns its own
-structured failure keeps it; SEP-2322 input requests; anything that isn't a tool result,
-such as a task acknowledgement; and, in dynamic mode only, the reserved tools
-`search_tools` and `call_tool` (in eager mode they are ordinary service tools and are
-validated like any other).
+**Output validation failure (`output_validation_failed`).** A typed tool’s successful
+payload that breaks its `outputSchema` is returned as this error result after the tool already
+ran. `details.structured_content` holds the original payload and may be `null`; do not retry
+blindly — reconcile with the saved payload instead. The `_meta.fastmcp.wrap_result` flag is
+dropped from the error result. The message names the failing JSON path, and that prefix is
+placed first so it survives the 500-character cap.
+
+`invalid_arguments` details never copy raw input values, Pydantic URLs, custom validator
+messages, or a top-level unexpected argument key (which is client input, not a declared
+parameter); only a declared top-level parameter name and a kit-owned safe label are included.
+The message omits unexpected keys too. The normalizer itself falls back to a generic
+`internal_error` envelope if classification, logging or envelope construction fails, so it
+never raises a protocol error for a tool failure. When FastMCP's `AuthMiddleware` refuses a
+call, a tool the caller cannot resolve (missing, disabled or hidden) stays `unknown_tool`; an
+authorization denial for a resolvable tool is `authorization_error`.
+
+**Wire calls only; in-process behavior is unchanged.** Normalization applies to wire
+`tools/call` requests (the outer pass) and to the dynamic proxy's inner target call through
+that outer pass, using the proxy target's name so direct and proxied envelopes match.
+Direct in-process `FastMCP.call_tool()` calls (outside a request) and nested provider or
+middleware calls keep FastMCP's exception behavior — `ValidationError`, `NotFoundError`,
+`ToolError` and an `ErrorHandlingMiddleware`-converted `MCPError` still propagate unchanged
+to the caller.
+
+**Provider failures keep their own shape.** A provider that returns a `ToolResult` — including
+an error result with its own `structuredContent.error.code`, or a legacy text-only error result
+— passes through unchanged. The kit recommends `{"error": {"code": …, "message": …, "details":
+{…}?}}` for provider errors and preserves `output_validation_failed`; `isError` is the required
+failure signal. Providers can adopt the kit codes where their failure matches the vocabulary,
+or keep provider-specific codes such as `quota_exceeded`.
+
+**Retry caveat.** Normally `invalid_arguments` and `unknown_tool` fail before the tool body
+runs, but classification is exception-type based: a tool or middleware that raises
+`ValidationError`/`NotFoundError` itself after side effects is still labelled that way. A tool
+`timeout=` expiry, `tool_error`, `authorization_error` and `internal_error` can also occur
+after work or middleware side effects. Do not retry blindly unless the provider documents
+idempotency or you can reconcile state.
+
+**Redaction and diagnostics.** Client-facing framework errors never include tracebacks,
+credentials, raw upstream responses, raw input values or internal exception details. The
+kit's own server log line records the tool name, code and exception class names only.
+FastMCP's core still logs unexpected exceptions server-side according to its own settings (an
+accepted residual risk; deployments that log sensitive exception text should filter or redact
+their server logs). `fastmcp.settings.mask_error_details` remains available for FastMCP's own
+non-kit behavior. A plain protocol `MCPError` raised directly (including FastMCP’s
+rate limiter) is re-raised unchanged, so its JSON-RPC message is not rewritten. A plain
+`MCPError` with a non-`MCPError` explicit cause — FastMCP’s `ErrorHandlingMiddleware`
+conversion of a tool error — is unwrapped back to that cause and normalized on normalized
+wire calls (so missing arguments still become `invalid_arguments` and unexpected failures
+become `internal_error` without the secret); in-process and nested callers still receive the
+original `MCPError`).
+
+**Pass-through rules.** The normalizer only handles raised exceptions, so object success
+`structuredContent` is never wrapped and error results are never validated against a
+success-only schema. The output validator never touches: legacy tools (no `outputSchema`);
+error results (`isError` is already true) — so a typed tool that returns its own structured
+failure keeps it; SEP-2322 input requests; anything that isn't a tool result, such as a task
+acknowledgement; and, in dynamic mode only, the reserved tools `search_tools` and `call_tool`
+(in eager mode they are ordinary service tools and are validated like any other).
 
 ## Visibility
 
@@ -264,13 +314,15 @@ For providers:
   type, adding a required input.
 
 For the kit itself: before 1.0, a minor version bump marks a breaking change (0.4.0
-breaks as described in the migration section).
+breaks as described in the migration section); additive contract extensions ship as patch
+releases (0.4.1 adds framework error codes).
 
 ## Supported FastMCP versions
 
-The kit requires `fastmcp>=4.1.3,<4.3`. The cap exists because exact-name search and the
-validator rely on FastMCP internals: `BM25SearchTransform._search` and its result types,
-and `_requested_version` for resolving a call's requested tool. 4.1.3 was audited for
+The kit requires `fastmcp>=4.1.3,<4.3`. The cap exists because exact-name search, the
+validator and the error normalizer rely on FastMCP internals: `BM25SearchTransform._search`
+and its result types, `_requested_version` for resolving a call's requested tool, FastMCP's
+exception classes and its `get_http_status_code`/`is_timeout_error` utilities. 4.1.3 was audited for
 this contract, and the whole suite — the contract tests included — passes on 4.2.8. CI
 runs the highest allowed versions on every kit change and weekly, so a breaking FastMCP
 patch fails here before it reaches a provider. Each new FastMCP minor needs the same
@@ -279,17 +331,19 @@ take kit upgrades quickly.
 
 ## Limits
 
-- **Task results are never validated.** A task-augmented call returns a task
-  acknowledgement, which passes through; the eventual task result is fetched outside
-  `tools/call` and is checked by neither FastMCP nor the kit. Calls dispatched by a name
-  `get_tool()` cannot resolve — hashed-name dispatch — are likewise not validated.
+- **Task results are never validated or normalized.** A task-augmented call returns a task
+  acknowledgement, which passes through; the eventual task result and background task
+  failures are reported through the tasks API, not `tools/call`, and get neither the
+  validator nor the structured error envelope. Calls dispatched by a name `get_tool()`
+  cannot resolve — hashed-name dispatch — are likewise not validated.
 - **Validation time is outside the tool timeout.** The tool's `timeout` wraps only its
   body; a compiled check costs about 0.2 s per 10k items and 1 s per 50k (in a worker
   thread, so the event loop stays free). Size limits you set cover what you send; they do
   not cover this check.
-- **Exception text reaches clients.** `fastmcp.settings.mask_error_details` defaults to
-  `False`, so an uncaught exception's message appears in its error result. The kit does
-  not change that; set it if your exceptions can carry secrets.
+- **Framework errors are sanitized; server logs are not.** Since 0.4.1 the kit masks
+  client-facing exception text for framework failures (see Errors), but FastMCP still logs
+  raw exception tracebacks server-side, and a provider-authored `ToolError` message is
+  forwarded as safe provider text. Filter server logs where exception text may carry secrets.
 - **Mounted servers.** The kit's reserved-name startup check sees a mounted server only as
   that server advertises its tools (a reserved name hidden inside one is not reported —
   the README documents this). And a mounted server's own middleware runs *inside* the
@@ -300,12 +354,67 @@ take kit upgrades quickly.
   FastMCP's `ResponseLimitingMiddleware` reshapes validation error results as well: a
   truncated error arrives as plain text with `isError: true`, losing `error.code` and the
   saved payload.
+- **Normalized framework error results bypass result-reshaping service middleware.** The
+  normalizer is outermost and builds these results after service middleware unwinds (for
+  both direct and proxied calls, because the outer pass normalizes proxy failures), so
+  `ResponseLimitingMiddleware` and similar middleware do not see normalized framework error
+  envelopes. An `invalid_arguments` result is bounded only by its documented per-field and
+  error-count caps (up to roughly 5 KB), not by a global response limit. The kit's
+  `output_validation_failed` result is produced innermost and still passes through service
+  middleware (previous bullet).
+- **Direct protocol `MCPError` stays a JSON-RPC error.** A direct `MCPError` (including
+  FastMCP's `RateLimitingMiddleware`/`RateLimitError` and missing-client-capability) is
+  re-raised unchanged on direct and proxied paths, so its message is a JSON-RPC error, not a
+  tool-result envelope. FastMCP's `ErrorHandlingMiddleware` conversion is unwrapped back to its
+  cause and normalized instead, preserving envelopes and redaction.
+
+- **Transformed tools are not used by the kit.** A provider that registers a
+  `Tool.from_tool` transformed tool may get that transform's own adapter exceptions, which
+  can fall outside FastMCP's `ValidationError` and normalize as `internal_error`; the kit
+  does not create transformed tools.
+- **Visibility can change between refusal and classification.** On an authorization refusal
+  the normalizer re-checks whether the tool resolves for the caller to keep missing/hidden
+  tools `unknown_tool`; a tool whose visibility changes between the two lookups is classified
+  by the lookup at error time and never reveals the name or existence.
 - **Middleware added after `create_mcp_app()` runs inside the validator.** The kit adds
   the validator last, and FastMCP applies later additions closer to the tool. A subclass
   that calls `mcp.add_middleware()` on the finished app is checked by the validator, not
   the other way round.
 - **Response caches skip validation.** `ResponseCachingMiddleware` answers cache hits
   before the validator can see the result (see Migration for the 0.3 cache problem).
+
+## Migrating from 0.4
+
+0.4.1 adds structured error envelopes to framework-level tool failures; it is an additive
+patch release with no breaking contract change. Success payloads, schemas, discovery and
+pipeline behavior are unchanged.
+
+- **New codes.** Clients can now branch on `invalid_arguments`, `unknown_tool`,
+  `internal_error`, `tool_error` and `authorization_error` without parsing text. Keep
+  tolerating an absent `structuredContent.error.code` until every provider server you call is
+  on 0.4.1+ — a foreign or older server still returns text-only FastMCP failures.
+- **Changed text.** Framework error content text is now a bounded safe message (no raw
+  input values, unexpected argument keys, tracebacks, upstream bodies or internal exception
+  text; explicit safe provider `ToolError`/`AuthorizationError` text stays bounded provider
+  text). `unknown_tool` is the fixed message `Unknown tool` and does not echo the requested
+  name. It was never part of the contract; clients must branch on `isError` and `error.code`,
+  never on text.
+- **Unchanged in-process behavior.** Direct in-process `FastMCP.call_tool()` and nested
+  provider/middleware calls keep FastMCP's exceptions; normalization applies to wire
+  `tools/call` results.
+- **Protocol caveat.** A direct protocol `MCPError` (including FastMCP's rate limiter and
+  missing-client-capability) remains a JSON-RPC error and is not passed through the envelope
+  or redaction; on wire calls `ErrorHandlingMiddleware` conversions are unwrapped to their
+  cause and normalized, while in-process/nested calls keep the original `MCPError`.
+- **Preserved behavior.** Provider-returned error results (including `quota_exceeded`) and
+  `output_validation_failed` keep their exact `structuredContent`; success object content is
+  never wrapped; protocol-level errors (`MCPError`, malformed JSON-RPC/params, HTTP auth
+  rejection) remain protocol errors.
+- **Rollout order.** Publish kit `0.4.1`, providers bump/redeploy their pinned dependency,
+  then clients adopt the codes. No data migration or cache flush is required. Roll back by
+  redeploying the previous tag; clients must still tolerate text-only errors.
+- **Logging.** The kit's own log line is redacted; FastMCP's server-side traceback logging is
+  unchanged (filter logs if your exception text can carry secrets).
 
 ## Migrating from 0.3
 

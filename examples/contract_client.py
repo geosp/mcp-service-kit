@@ -43,14 +43,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 class ContractError(RuntimeError):
     """A tool call came back as an error result.
 
-    `code` holds `structuredContent.error.code` when the server sent one (the
-    kit's own failure is `output_validation_failed`), and None for FastMCP's
-    text-only failures — unknown tool, invalid arguments, a raised exception.
+    `code` holds `structuredContent.error.code` when the server sent one:
+    `invalid_arguments`, `unknown_tool`, `internal_error`, `tool_error`,
+    `authorization_error` from a kit 0.4.1+ server, `output_validation_failed`
+    from a typed tool's output check, or a provider's own code. It is None only
+    for a foreign or older server that sent no structured error envelope.
     `details` holds `structuredContent.error.details` when present: for
     `output_validation_failed` it carries the original payload, which the
-    client reconciles instead of retrying (the tool already ran).
-    Branch on the code, never on the text: the text differs between discovery
-    modes and is not part of the contract.
+    client reconciles instead of retrying (the tool already ran); for
+    `invalid_arguments` it lists sanitized declared field names and messages
+    (unexpected top-level argument keys are omitted). `unknown_tool` uses a
+    fixed tool-independent message and authorization messages do not name the
+    tool, so direct and proxied results match. Branch on the code, never on the
+    text: framework error text is bounded/safe and not part of the contract.
     """
 
     def __init__(
@@ -105,7 +110,9 @@ async def run_contract(
     dynamic mode, direct in eager mode. The advertised `outputSchema` is
     checked with `jsonschema`, and a failure is raised as `ContractError` or
     `jsonschema.ValidationError` — the client branches on `isError` and the
-    error code, never on text.
+    error code, never on text. Framework errors from a kit 0.4.1+ server are
+    returned with stable codes; `unknown_tool` and authorization messages are
+    tool-independent, while `invalid_arguments` lists only declared field names.
 
     Returns the validated `structuredContent`.
 
@@ -134,7 +141,7 @@ async def run_contract(
 def _raise_call_error(prefix: str, result: Any) -> None:
     """Raise the error result as a ContractError carrying its error code and details."""
     # Only isError and structuredContent.error are the contract; the text
-    # block differs between modes and must not be parsed.
+    # block is not part of the contract and must not be parsed.
     error = (result.structured_content or {}).get("error")
     code = error.get("code") if isinstance(error, dict) else None
     details = error.get("details") if isinstance(error, dict) else None

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.1
+
+### Added
+
+- **Structured framework error envelopes.** Framework-level tool failures now return
+  `isError: true` with `structuredContent.error.code` in `invalid_arguments`,
+  `unknown_tool`, `internal_error`, `tool_error` or `authorization_error`, a safe bounded
+  message, and sanitized details for invalid arguments. Eager-direct, dynamic-direct and
+  dynamic-proxied calls over stdio and Streamable HTTP return the same envelope. Provider
+  error results and `output_validation_failed` keep their exact codes and structured
+  content; protocol-level errors (`MCPError`, malformed JSON-RPC/params, HTTP auth
+  rejection) remain protocol errors.
+- Client-facing framework errors no longer echo raw input values, Pydantic URLs, tracebacks,
+  upstream bodies or exception text. The kit's own log line records tool name, code and
+  exception class names; FastMCP's server-side traceback logging is unchanged.
+
+### Changed
+
+- Normalization applies to wire `tools/call` requests and the dynamic proxy's outer pass;
+  direct in-process `FastMCP.call_tool()` and nested provider/middleware calls keep
+  FastMCP's exception behavior. Proxied framework failures now use the proxy target's name,
+  match direct messages/envelopes, and re-raise service-middleware `MCPError`s (for example
+  `RateLimitingMiddleware`) as the original protocol error. A plain `MCPError` with a
+  non-`MCPError` explicit cause (FastMCP `ErrorHandlingMiddleware` conversion) is unwrapped
+  back to that cause and normalized on wire calls so the envelope and redaction still apply;
+  in-process and nested callers keep the original `MCPError` exception type. On proxy inner
+  passes, `ErrorHandlingMiddleware` failures are tracked back to their cause for the outer
+  wire envelope without changing the exception type seen by nested callers.
+- `unknown_tool` content text is the fixed `Unknown tool` (it no longer echoes the requested
+  name), `invalid_arguments` omits unexpected top-level argument keys from details/message,
+  and authorization messages are tool-independent with bounded required scopes. A direct
+  protocol `MCPError` (including `RateLimitingMiddleware`) remains a JSON-RPC error.
+- Error text for framework failures is now a bounded safe message; it was never part of the
+  contract, so clients should branch on `isError` and `error.code`. `docs/CONTRACT.md` adds
+  the error-code table, retry caveat, redaction rules and migration from 0.4. No breaking
+  contract change: release `0.4.1` is additive (publish kit, upgrade providers, then adopt
+  client codes; no cache flush or data migration).
+
 ## 0.4.0
 
 ### Breaking

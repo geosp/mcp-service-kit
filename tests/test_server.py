@@ -7,6 +7,9 @@ from fastmcp import Client
 from fastmcp.server.auth import JWTVerifier
 
 from mcp_service_kit import BaseServerConfig
+from mcp_service_kit.discovery import CALL_TOOL_NAME
+from mcp_service_kit.errors import ErrorNormalizationMiddleware
+from mcp_service_kit.validation import OutputValidationMiddleware
 
 from .conftest import DummyServer, DummyService
 
@@ -130,3 +133,13 @@ async def test_metadata_and_middleware_reach_fastmcp():
     async with Client(mcp) as client:
         assert client.instructions == "Use add for arithmetic."
         assert client.server_info.version == "0.0.0"
+
+
+@pytest.mark.parametrize("tool_discovery", ["eager", "dynamic"])
+def test_error_normalizer_is_outermost_and_validator_is_innermost(tool_discovery):
+    mcp = make_server(ConfiguredServer, tool_discovery=tool_discovery).create_mcp_app()
+    assert isinstance(mcp.middleware[0], ErrorNormalizationMiddleware)
+    expected_proxy = CALL_TOOL_NAME if tool_discovery == "dynamic" else None
+    assert mcp.middleware[0]._proxy_name == expected_proxy
+    assert isinstance(mcp.middleware[-1], OutputValidationMiddleware)
+    assert any(type(m).__name__ == "TimingMiddleware" for m in mcp.middleware)

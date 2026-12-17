@@ -48,9 +48,10 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from .discovery import RESERVED_TOOL_NAMES
+from .errors import MAX_MESSAGE_LENGTH as MAX_MESSAGE_LENGTH
+from .errors import bounded_message, error_result
 
 OUTPUT_VALIDATION_FAILED = "output_validation_failed"
-MAX_MESSAGE_LENGTH = 500
 DEFAULT_VALIDATOR_CACHE_SIZE = 256
 
 
@@ -62,18 +63,6 @@ def _compile_validator(schema_json: str) -> Validator:
     # An explicit empty registry: `$ref`s resolve within the schema document
     # and the bundled metaschemas, and nothing is ever fetched.
     return validator_cls(schema, registry=Registry())
-
-
-def bounded_message(prefix: str, detail: str) -> str:
-    """Join a message's prefix and detail, cut to MAX_MESSAGE_LENGTH characters.
-
-    The prefix names the tool and the failing path, so it comes first and
-    survives the cut; the detail, which may quote a large value, is cut.
-    """
-    message = f"{prefix}: {detail}" if detail else prefix
-    if len(message) <= MAX_MESSAGE_LENGTH:
-        return message
-    return message[: MAX_MESSAGE_LENGTH - 1] + "…"
 
 
 def _error_meta(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -100,17 +89,11 @@ def output_validation_error(
     message: str, structured_content: Any, meta: Mapping[str, Any] | None = None
 ) -> ToolResult:
     """The error result that replaces a result breaking its tool's schema."""
-    return ToolResult(
-        content=message,
-        structured_content={
-            "error": {
-                "code": OUTPUT_VALIDATION_FAILED,
-                "message": message,
-                "details": {"structured_content": structured_content},
-            }
-        },
+    return error_result(
+        OUTPUT_VALIDATION_FAILED,
+        message,
+        {"structured_content": structured_content},
         meta=_error_meta(meta),
-        is_error=True,
     )
 
 

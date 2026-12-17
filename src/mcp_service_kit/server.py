@@ -20,7 +20,7 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import Middleware
 from starlette.types import ASGIApp
 
-from . import discovery, validation
+from . import discovery, errors, validation
 from .config import BaseServerConfig
 
 # Get module logger
@@ -242,13 +242,23 @@ class BaseMCPServer(abc.ABC):
         else:
             init_instructions = detailed
 
+        # The error normalizer is first, so it is outermost and sees exceptions
+        # from service middleware as well as from the tool core. The output
+        # validator is added last below, so it stays innermost.
+        middleware = [
+            errors.ErrorNormalizationMiddleware(
+                proxy_name=discovery.CALL_TOOL_NAME if dynamic else None
+            ),
+            *self.create_middleware(),
+        ]
+
         # Create MCP app
         mcp = FastMCP(
             self.service.get_service_name(),
             instructions=init_instructions,
             version=self.service_version,
             auth=auth_provider,
-            middleware=self.create_middleware(),
+            middleware=middleware,
             lifespan=lifespan,
         )
 

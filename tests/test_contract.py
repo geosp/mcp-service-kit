@@ -13,6 +13,7 @@ starts once, which is why every test here shares the module's event loop.
 
 import asyncio
 import contextlib
+import json
 import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -24,11 +25,24 @@ import pytest
 import pytest_asyncio
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
+from fastmcp.exceptions import NotFoundError, ToolError
+from fastmcp.exceptions import ValidationError as FastMCPValidationError
+from fastmcp.server.middleware.rate_limiting import RateLimitingMiddleware
 from fastmcp.server.transforms.search import BM25SearchTransform
+from mcp.shared.exceptions import MCPError
 from mcp.types import ElicitResult
+from mcp_types.jsonrpc import MISSING_REQUIRED_CLIENT_CAPABILITY
 
 from mcp_service_kit import BaseServerConfig
 from mcp_service_kit.discovery import CALL_TOOL_NAME, SEARCH_TOOL_NAME
+from mcp_service_kit.errors import (
+    AUTHORIZATION_ERROR,
+    INTERNAL_ERROR,
+    INVALID_ARGUMENTS,
+    MAX_MESSAGE_LENGTH,
+    TOOL_ERROR,
+    UNKNOWN_TOOL,
+)
 
 from .contract_service import (
     APP_ONLY_TOOL,
@@ -54,10 +68,20 @@ from .contract_service import (
     TYPED_ERROR_TOOL,
     TYPED_TOOLS,
     UNSTRUCTURED_TOOL,
+    AuthMiddlewareServer,
+    CompositionServer,
     ContractServer,
+    ErrorHandlingMiddlewareServer,
+    GlobalMiddlewareFailureServer,
+    MiddlewareFailureServer,
+    ProtocolServer,
+    RateLimitedServer,
     ReservedNameServer,
     SearchServer,
+    TokenServer,
     ValidationServer,
+    VersionedAuthMiddlewareServer,
+    VersionedServer,
 )
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -390,6 +414,7 @@ async def test_proxied_result_equals_direct_result(clients):
     error = results[STRUCTURED_ERROR_TOOL]
     assert error["isError"] is True
     assert error["structuredContent"]["error"]["code"] == "quota_exceeded"
+    assert error["_meta"]["provider"] == {"trace_id": "abc123"}
 
 
 # --------------------------------------------------------------------- R7 · failure parity
@@ -443,26 +468,24 @@ async def test_restricted_tools_follow_the_transports_auth_model(clients):
         found = await search_entry(clients["dynamic"], name) is not None
         through_proxy = await proxied(clients["dynamic"], name, RESTRICTED_ARGUMENTS)
         direct = await clients["eager"].call_tool_mcp(name, RESTRICTED_ARGUMENTS)
+        direct_dynamic = await clients["dynamic"].call_tool_mcp(name, RESTRICTED_ARGUMENTS)
         assert found is trusted, name
         assert (name in eager_names) is trusted, name
         assert through_proxy.is_error is not trusted, name
         assert direct.is_error is not trusted, name
+        assert direct_dynamic.is_error is not trusted, name
+        if not trusted:
+            for refused in (through_proxy, direct, direct_dynamic):
+                assert refused.structured_content["error"]["code"] == UNKNOWN_TOOL, name
         if trusted:
             assert dump(through_proxy) == dump(direct), name
             assert direct.structured_content == {"result": payload}, name
 
 
-class TokenServer(ContractServer):
-    tokens = {
-        "admin-token": {"client_id": "operator", "scopes": ["admin"]},
-        "reader-token": {"client_id": "reader", "scopes": []},
-    }
-
-
 @asynccontextmanager
-async def token_clients(tool_discovery: str):
+async def token_clients(tool_discovery: str, server_class=TokenServer):
     """One TokenServer over HTTP, and a connected client for each of its tokens."""
-    server = make_server(tool_discovery, TokenServer, transport="http", auth_enabled=True)
+    server = make_server(tool_discovery, server_class, transport="http", auth_enabled=True)
     app = server.create_asgi_app()
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(app.router.lifespan_context(app))
@@ -484,9 +507,17 @@ async def test_restricted_tools_follow_each_callers_token_over_http():
                 found = await search_entry(dynamic[token], name) is not None
                 through_proxy = await proxied(dynamic[token], name, RESTRICTED_ARGUMENTS)
                 direct = await eager[token].call_tool_mcp(name, RESTRICTED_ARGUMENTS)
+                direct_dynamic = await dynamic[token].call_tool_mcp(name, RESTRICTED_ARGUMENTS)
                 assert found is allowed, (token, name)
                 assert through_proxy.is_error is not allowed, (token, name)
                 assert direct.is_error is not allowed, (token, name)
+                assert direct_dynamic.is_error is not allowed, (token, name)
+                if not allowed:
+                    for refused in (through_proxy, direct, direct_dynamic):
+                        assert refused.structured_content["error"]["code"] == UNKNOWN_TOOL, (
+                            token,
+                            name,
+                        )
                 if allowed:
                     assert dump(through_proxy) == dump(direct), name
                     assert direct.structured_content == {"result": payload}, name
@@ -685,3 +716,514 @@ async def test_every_visible_contract_tool_is_found_first_by_its_name(clients):
     eager = {tool.name for tool in await clients["eager"].list_tools()}
     for name in sorted(eager - {APP_ONLY_TOOL}):
         assert (await names(clients["dynamic"], name))[0] == name, name
+
+
+# --------------------------------------------------------------------- issue #5 · framework errors
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module", params=TRANSPORTS)
+async def middleware_clients(request):
+    arguments = both_modes(server_class=MiddlewareFailureServer)
+    async with transport_clients(request.param, arguments) as connected:
+        yield connected
+
+
+FRAMEWORK_FAILURE_CASES = {
+    "missing_argument": ("get_person", {}, INVALID_ARGUMENTS),
+    "wrong_argument_type": (
+        "get_person",
+        {"name": {"secret-input": True}},
+        INVALID_ARGUMENTS,
+    ),
+    "unknown_tool": ("no_such_tool", {}, UNKNOWN_TOOL),
+    "tool_error": ("tool_error", {}, TOOL_ERROR),
+    "custom_validator": ("validated_tool", {"value": "wire-secret-xyz"}, INVALID_ARGUMENTS),
+    "unexpected_argument": (
+        "get_person",
+        {"name": "ann", "sk_live_SECRETKEY": 5},
+        INVALID_ARGUMENTS,
+    ),
+    "rate_limited": ("rate_limited", {}, TOOL_ERROR),
+    "upstream_timeout": ("upstream_timeout", {}, TOOL_ERROR),
+    "crash": ("crash", {}, INTERNAL_ERROR),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FRAMEWORK_FAILURE_CASES))
+async def test_framework_errors_match_across_modes_and_paths(clients, case):
+    name, arguments, code = FRAMEWORK_FAILURE_CASES[case]
+    results = await both_ways(clients, name, arguments)
+    for way, result in results.items():
+        assert result.is_error is True, way
+        error = result.structured_content["error"]
+        assert error["code"] == code, (case, way, error)
+        assert [block.text for block in result.content] == [error["message"]], way
+        assert len(error["message"]) <= MAX_MESSAGE_LENGTH, way
+        if code != INVALID_ARGUMENTS:
+            assert "details" not in error, (case, way, error)
+
+    assert dump(results["direct"]) == dump(results["dynamic direct"])
+    assert dump(results["direct"]) == dump(results["proxied"])
+
+    result = results["direct"]
+    error = result.structured_content["error"]
+    dumped = dump(result)
+    if case == "missing_argument":
+        assert error["details"]["tool"] == "get_person"
+        missing = error["details"]["errors"][0]
+        assert missing["field"] == "name"
+        assert missing["message"] == "Missing required argument"
+        assert "missing" in error["message"].lower()
+    if case == "wrong_argument_type":
+        assert "secret-input" not in str(dumped)
+        assert error["details"]["errors"][0]["field"] == "name"
+    if case == "custom_validator":
+        assert "wire-secret-xyz" not in str(dumped)
+        assert "secret-wire" not in str(dumped)
+        assert error["details"]["errors"][0]["field"] == "value"
+    if case == "unexpected_argument":
+        assert "sk_live_SECRETKEY" not in str(dumped)
+        assert "field" not in error["details"]["errors"][0]
+        assert error["details"]["errors"][0]["type"] == "unexpected_keyword_argument"
+        assert error["message"] == "Invalid arguments for tool 'get_person': Unexpected argument"
+    if case == "rate_limited":
+        assert error["message"] == "Rate limited by upstream API, please retry later"
+        assert "secret-429" not in str(dumped)
+    if case == "upstream_timeout":
+        assert error["message"] == "Upstream request timed out, please retry"
+        assert "secret-timeout" not in str(dumped)
+    if case == "tool_error":
+        assert error["message"] == "domain failure: quota exceeded"
+    if case == "crash":
+        assert "secret" not in str(dumped).lower()
+        assert "unexpected internal failure" not in str(dumped)
+        assert "Traceback" not in str(dumped)
+
+
+async def test_discovery_refusals_return_unknown_tool(clients):
+    for mode in ("eager", "dynamic"):
+        direct_disabled = await clients[mode].call_tool_mcp(DISABLED_TOOL, {"x": 1})
+        assert direct_disabled.structured_content["error"]["code"] == UNKNOWN_TOOL, mode
+    proxied_disabled = await proxied(clients["dynamic"], DISABLED_TOOL, {"x": 1})
+    assert proxied_disabled.structured_content["error"]["code"] == UNKNOWN_TOOL
+    proxied_app_only = await proxied(clients["dynamic"], APP_ONLY_TOOL, {"x": 1})
+    assert proxied_app_only.structured_content["error"]["code"] == UNKNOWN_TOOL
+    # Existing contract: app-only tools still run on a direct tools/call.
+    for mode in ("eager", "dynamic"):
+        direct = await clients[mode].call_tool_mcp(APP_ONLY_TOOL, {"x": 1})
+        assert direct.is_error is False, mode
+        assert direct.structured_content == {"x": 1}, mode
+
+
+async def test_proxy_invalid_arguments_and_synthetic_targets(clients):
+    missing = await clients["dynamic"].call_tool_mcp(CALL_TOOL_NAME, {})
+    assert missing.is_error is True
+    assert missing.structured_content["error"]["code"] == INVALID_ARGUMENTS
+
+    wrong_type = await clients["dynamic"].call_tool_mcp(CALL_TOOL_NAME, {"name": 5})
+    assert wrong_type.structured_content["error"]["code"] == INVALID_ARGUMENTS
+    assert wrong_type.structured_content["error"]["details"]["errors"][0]["field"] == "name"
+    assert "input_value" not in str(dump(wrong_type))
+    assert "input_type" not in str(dump(wrong_type))
+
+    malformed_fields = await clients["dynamic"].call_tool_mcp(
+        CALL_TOOL_NAME, {"name": SEARCH_TOOL_NAME, "arguments": "bad"}
+    )
+    assert malformed_fields.structured_content["error"]["code"] == INVALID_ARGUMENTS
+    assert (
+        malformed_fields.structured_content["error"]["details"]["errors"][0]["field"]
+        == "arguments"
+    )
+    assert "synthetic" not in malformed_fields.structured_content["error"]["message"]
+
+    for target in (SEARCH_TOOL_NAME, CALL_TOOL_NAME):
+        refused = await proxied(clients["dynamic"], target, {})
+        assert refused.is_error is True, target
+        error = refused.structured_content["error"]
+        assert error["code"] == INVALID_ARGUMENTS, (target, error)
+        assert "synthetic" in error["message"], target
+        assert error["details"]["errors"][0]["type"] == "custom_error", target
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "secret"),
+    [
+        ("get_pair", INTERNAL_ERROR, "middleware-secret"),
+        ("tree", AUTHORIZATION_ERROR, None),
+    ],
+)
+async def test_service_middleware_failures_are_normalized(
+    middleware_clients, name, code, secret
+):
+    results = await both_ways(middleware_clients, name, {})
+    for way, result in results.items():
+        assert result.is_error is True, way
+        error = result.structured_content["error"]
+        assert error["code"] == code, (way, error)
+        assert len(error["message"]) > 10, way
+        if secret:
+            assert secret not in str(dump(result)), way
+    assert dump(results["direct"]) == dump(results["dynamic direct"])
+    assert dump(results["direct"]) == dump(results["proxied"])
+
+
+async def test_framework_errors_bypass_all_tool_response_limiter(middleware_clients):
+    results = await both_ways(middleware_clients, "get_person", {})
+    for way, result in results.items():
+        assert result.is_error is True, way
+        error = result.structured_content["error"]
+        assert error["code"] == INVALID_ARGUMENTS, (way, error)
+        assert len(error["message"]) > 10, way
+    assert dump(results["direct"]) == dump(results["dynamic direct"])
+    assert dump(results["direct"]) == dump(results["proxied"])
+
+
+async def test_raw_protocol_failures_remain_jsonrpc_errors():
+    server = make_server(
+        "dynamic", ContractServer, transport="http", auth_enabled=False
+    )
+    app = server.create_asgi_app()
+    path = urlsplit(server.http_endpoint_url()).path
+    headers = {"accept": "application/json, text/event-stream"}
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    async with app.router.lifespan_context(app):
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            init_response = await client.post(path, json=initialize, headers=headers)
+            session_headers = dict(headers)
+            session_headers["mcp-session-id"] = init_response.headers["mcp-session-id"]
+            await client.post(
+                path,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers=session_headers,
+            )
+            missing_name = await client.post(
+                path,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"arguments": {}},
+                },
+                headers=session_headers,
+            )
+            wrong_name = await client.post(
+                path,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": 5},
+                },
+                headers=session_headers,
+            )
+            bad_json = await client.post(
+                path,
+                content="{",
+                headers={**session_headers, "content-type": "application/json"},
+            )
+
+    def sse_json(response):
+        return next(
+            json.loads(line[5:].strip())
+            for line in response.text.splitlines()
+            if line.startswith("data:")
+        )
+
+    for response in (missing_name, wrong_name):
+        payload = sse_json(response)
+        assert response.status_code == 200
+        assert "result" not in payload
+        assert payload["error"]["code"] == -32602
+    parse_payload = bad_json.json()
+    assert bad_json.status_code == 400
+    assert "result" not in parse_payload
+    assert parse_payload["error"]["code"] == -32700
+
+
+async def test_http_auth_rejection_keeps_http_status():
+    server = make_server(
+        "dynamic", TokenServer, transport="http", auth_enabled=True
+    )
+    app = server.create_asgi_app()
+    path = urlsplit(server.http_endpoint_url()).path
+    headers = {"accept": "application/json, text/event-stream"}
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    tools_call = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "get_person", "arguments": {"name": "ann"}},
+    }
+    async with app.router.lifespan_context(app):
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            responses = [
+                await client.post(path, json=initialize, headers=headers),
+                await client.post(path, json=tools_call, headers=headers),
+                await client.post(
+                    path,
+                    json=tools_call,
+                    headers={**headers, "authorization": "Bearer wrong-token"},
+                ),
+            ]
+    for response in responses:
+        assert response.status_code == 401
+        assert "structuredContent" not in response.text
+        assert "isError" not in response.text
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("mode", MODES)
+async def test_tool_mcp_error_stays_a_protocol_error(transport, mode):
+    async with connect(
+        transport, mode, server_class=ProtocolServer, **CLIENT_TIMEOUTS
+    ) as client:
+        with pytest.raises(MCPError) as direct_raised:
+            await client.call_tool_mcp("missing_capability", {})
+        if mode == "dynamic":
+            with pytest.raises(MCPError) as proxied_raised:
+                await proxied(client, "missing_capability", {})
+            assert (
+                proxied_raised.value.error.code
+                == direct_raised.value.error.code
+                == MISSING_REQUIRED_CLIENT_CAPABILITY
+            )
+    assert direct_raised.value.error.code == MISSING_REQUIRED_CLIENT_CAPABILITY
+    assert "required capability" in str(direct_raised.value)
+    assert "structuredContent" not in str(direct_raised.value)
+
+
+async def test_framework_error_wire_envelopes_match_across_transports():
+    seen: dict[str, dict[str, dict]] = {}
+
+    def record(label: str, transport: str, result) -> None:
+        seen.setdefault(label, {})[transport] = dump(result)
+
+    for transport in TRANSPORTS:
+        async with transport_clients(transport, both_modes()) as connected:
+            for case, (name, arguments, _code) in FRAMEWORK_FAILURE_CASES.items():
+                results = await both_ways(connected, name, arguments)
+                for way, result in results.items():
+                    record(f"{case}:{way}", transport, result)
+            for mode in MODES:
+                record(
+                    f"disabled:{mode}:direct",
+                    transport,
+                    await connected[mode].call_tool_mcp(DISABLED_TOOL, {"x": 1}),
+                )
+            record(
+                "disabled:dynamic:proxied",
+                transport,
+                await proxied(connected["dynamic"], DISABLED_TOOL, {"x": 1}),
+            )
+            record(
+                "app_only:proxied",
+                transport,
+                await proxied(connected["dynamic"], APP_ONLY_TOOL, {"x": 1}),
+            )
+            for label, arguments in (
+                ("proxy_missing", {}),
+                ("proxy_wrong_type", {"name": 5}),
+                (
+                    "proxy_target_fields",
+                    {"name": SEARCH_TOOL_NAME, "arguments": "bad"},
+                ),
+            ):
+                record(
+                    label,
+                    transport,
+                    await connected["dynamic"].call_tool_mcp(CALL_TOOL_NAME, arguments),
+                )
+            for target in (SEARCH_TOOL_NAME, CALL_TOOL_NAME):
+                record(
+                    f"synthetic:{target}",
+                    transport,
+                    await proxied(connected["dynamic"], target, {}),
+                )
+
+    for transport in TRANSPORTS:
+        async with transport_clients(
+            transport, both_modes(server_class=MiddlewareFailureServer)
+        ) as connected:
+            for name in ("get_pair", "tree"):
+                results = await both_ways(connected, name, {})
+                for way, result in results.items():
+                    record(f"middleware:{name}:{way}", transport, result)
+        async with transport_clients(
+            transport, both_modes(server_class=GlobalMiddlewareFailureServer)
+        ) as connected:
+            results = await both_ways(connected, "get_person", {"name": "ann"})
+            for way, result in results.items():
+                record(f"global-middleware:{way}", transport, result)
+
+    for label, per_transport in seen.items():
+        assert set(per_transport) == set(TRANSPORTS), label
+        baseline = per_transport["memory"]
+        for transport in ("http", "stdio"):
+            assert per_transport[transport] == baseline, (
+                label,
+                transport,
+                baseline,
+                per_transport[transport],
+            )
+
+
+async def test_auth_middleware_refusals_follow_visibility_and_scope():
+    async with token_clients("dynamic", AuthMiddlewareServer) as dynamic:
+        admin = dynamic["admin-token"]
+        reader = dynamic["reader-token"]
+        # Missing and disabled tools stay ambiguous unknown_tool through both paths.
+        for name in ("no_such_tool", DISABLED_TOOL):
+            direct = await admin.call_tool_mcp(name, {})
+            through_proxy = await proxied(admin, name, {})
+            assert direct.structured_content["error"]["code"] == UNKNOWN_TOOL, name
+            assert through_proxy.structured_content["error"]["code"] == UNKNOWN_TOOL, name
+            assert dump(through_proxy) == dump(direct), name
+
+        # A resolvable tool denied by the global scope check is authorization_error,
+        # with the same tool-independent safe message direct and proxied.
+        direct = await reader.call_tool_mcp("get_person", {"name": "ann"})
+        through_proxy = await proxied(reader, "get_person", {"name": "ann"})
+        assert direct.structured_content["error"]["code"] == AUTHORIZATION_ERROR
+        assert through_proxy.structured_content["error"]["code"] == AUTHORIZATION_ERROR
+        assert dump(through_proxy) == dump(direct)
+
+        # An auth=-hidden tool stays unknown_tool under the reader token both paths.
+        hidden_direct = await reader.call_tool_mcp("admin_only", RESTRICTED_ARGUMENTS)
+        hidden_proxied = await proxied(reader, "admin_only", RESTRICTED_ARGUMENTS)
+        assert hidden_direct.structured_content["error"]["code"] == UNKNOWN_TOOL
+        assert hidden_proxied.structured_content["error"]["code"] == UNKNOWN_TOOL
+        assert dump(hidden_proxied) == dump(hidden_direct)
+
+
+
+async def test_in_process_call_tool_keeps_exception_behavior():
+    for mode in MODES:
+        app = make_server(mode, ContractServer).create_mcp_app()
+        success = await app.call_tool("get_person", {"name": "ann"})
+        assert success.is_error is False
+        with pytest.raises(FastMCPValidationError):
+            await app.call_tool("get_person", {})
+        with pytest.raises(NotFoundError):
+            await app.call_tool("no_such_tool", {})
+        with pytest.raises(ToolError):
+            await app.call_tool("crash", {})
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    "server_class", [VersionedServer, VersionedAuthMiddlewareServer]
+)
+async def test_versioned_tool_visibility_uses_requested_version(mode, server_class):
+    app = make_server(mode, server_class).create_mcp_app()
+    async with Client(app) as client:
+        missing_version = await client.call_tool_mcp(
+            "versioned_add",
+            {"a": 1, "b": 2},
+            meta={"fastmcp": {"version": "9.9"}},
+        )
+        assert missing_version.is_error is True
+        assert (
+            missing_version.structured_content["error"]["code"] == UNKNOWN_TOOL
+        )
+        matched = await client.call_tool_mcp(
+            "versioned_add",
+            {"a": 1, "b": 2},
+            meta={"fastmcp": {"version": "1.0"}},
+        )
+        assert matched.is_error is False
+        assert matched.structured_content == {"result": 3}
+
+
+async def test_rate_limiting_middleware_mcp_error_stays_protocol_direct_and_proxied():
+    server = make_server("dynamic", RateLimitedServer)
+    mcp = server.create_mcp_app()
+    limiter = next(
+        m for m in mcp.middleware if isinstance(m, RateLimitingMiddleware)
+    )
+    async with Client(mcp) as client:
+        limiter.global_limiter.tokens = 0
+        with pytest.raises(MCPError) as direct_raised:
+            await client.call_tool_mcp("get_person", {"name": "ann"})
+        limiter.global_limiter.tokens = 1
+        with pytest.raises(MCPError) as proxied_raised:
+            await proxied(client, "get_person", {"name": "ann"})
+    assert direct_raised.value.error.code == -32000
+    assert proxied_raised.value.error.code == direct_raised.value.error.code
+    assert proxied_raised.value.error.message == direct_raised.value.error.message
+
+
+async def test_error_handling_middleware_unwraps_to_error_envelopes():
+    for mode in MODES:
+        app = make_server(mode, ErrorHandlingMiddlewareServer).create_mcp_app()
+        async with Client(app) as client:
+            crash = await client.call_tool_mcp("crash", {})
+            assert crash.is_error is True
+            assert crash.structured_content["error"]["code"] == INTERNAL_ERROR
+            assert "secret" not in str(dump(crash)).lower()
+            missing = await client.call_tool_mcp("get_person", {})
+            assert missing.structured_content["error"]["code"] == INVALID_ARGUMENTS
+            if mode == "dynamic":
+                proxied_crash = await proxied(client, "crash", {})
+                assert dump(proxied_crash) == dump(crash)
+                proxied_missing = await proxied(client, "get_person", {})
+                assert dump(proxied_missing) == dump(missing)
+
+
+async def test_in_process_error_handling_middleware_preserves_mcp_error():
+    for mode in MODES:
+        app = make_server(mode, ErrorHandlingMiddlewareServer).create_mcp_app()
+        with pytest.raises(MCPError) as crash:
+            await app.call_tool("crash", {})
+        assert crash.value.error.code == -32603
+        assert isinstance(crash.value.__cause__, ToolError)
+        with pytest.raises(MCPError) as missing:
+            await app.call_tool("get_person", {})
+        assert missing.value.error.code in {-32602, -32603}
+        assert isinstance(missing.value.__cause__, FastMCPValidationError)
+        with pytest.raises(MCPError) as unknown:
+            await app.call_tool("no_such_tool", {})
+        assert unknown.value.error.code == -32001
+        assert isinstance(unknown.value.__cause__, NotFoundError)
+
+async def test_auth_middleware_refusals_in_eager_mode():
+    async with token_clients("eager", AuthMiddlewareServer) as eager:
+        admin = eager["admin-token"]
+        reader = eager["reader-token"]
+        missing = await admin.call_tool_mcp("no_such_tool", {})
+        assert missing.structured_content["error"]["code"] == UNKNOWN_TOOL
+        hidden = await reader.call_tool_mcp("admin_only", RESTRICTED_ARGUMENTS)
+        assert hidden.structured_content["error"]["code"] == UNKNOWN_TOOL
+        denied = await reader.call_tool_mcp("get_person", {"name": "ann"})
+        assert denied.structured_content["error"]["code"] == AUTHORIZATION_ERROR
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_nested_provider_composition_keeps_exception_behavior(mode):
+    app = make_server(mode, CompositionServer).create_mcp_app()
+    async with Client(app) as client:
+        success = await client.call_tool_mcp("compose", {})
+        assert success.is_error is False
+        assert "ann" in str(success.content[0].text)
+        caught = await client.call_tool_mcp("compose_catches_failure", {})
+        assert caught.is_error is False
+        assert caught.content[0].text == "ToolError"
