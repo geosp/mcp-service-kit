@@ -24,7 +24,10 @@
   match direct messages/envelopes, and re-raise service-middleware `MCPError`s (for example
   `RateLimitingMiddleware`) as the original protocol error. A plain `MCPError` with a
   non-`MCPError` explicit cause (FastMCP `ErrorHandlingMiddleware` conversion) is unwrapped
-  back to that cause and normalized so the envelope and redaction still apply.
+  back to that cause and normalized on wire calls so the envelope and redaction still apply;
+  in-process and nested callers keep the original `MCPError` exception type. On proxy inner
+  passes, `ErrorHandlingMiddleware` failures are tracked back to their cause for the outer
+  wire envelope without changing the exception type seen by nested callers.
 - `unknown_tool` content text is the fixed `Unknown tool` (it no longer echoes the requested
   name), `invalid_arguments` omits unexpected top-level argument keys from details/message,
   and authorization messages are tool-independent with bounded required scopes. A direct

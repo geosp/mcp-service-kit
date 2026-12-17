@@ -47,7 +47,8 @@ still passes through it). Provider results keep their contract without rewrites;
 `ToolError`/`AuthorizationError` text remains bounded, tool-independent safe text while
 unexpected exception text is masked, and direct protocol `MCPError` (including FastMCP's
 rate limiter) stays a JSON-RPC error while `ErrorHandlingMiddleware` conversions are unwrapped
-back to their cause and normalized for envelope/redaction. FastMCP's
+back to their cause and normalized on wire calls for envelope/redaction; in-process and nested
+callers keep the original `MCPError` type. FastMCP's
 own server-side tracebacks are unchanged and remain an operational log-filtering concern.
 Future changes must preserve the code vocabulary, sanitization, fail-safe fallback, and the
 audited FastMCP internals when moving the dependency cap.

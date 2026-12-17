@@ -35,10 +35,10 @@ unwrapping, unexpected-key sanitization, output-validation docs, tests and ADR/R
 | Check | Result |
 | --- | --- |
 | `uv run ruff check` | All checks passed |
-| `uv run pytest -q` (locked FastMCP 4.1.3, pydantic 2.14.1) | 310 passed, 1 skipped in 31.40s |
+| `uv run pytest -q` (locked FastMCP 4.1.3, pydantic 2.14.1) | 311 passed, 1 skipped in 31.40s |
 | Fresh wheel build/install without `[redis]` | clean import ok, FastMCP 4.2.10, `invalid_arguments` |
-| Max-deps fresh venv (Python 3.14, FastMCP 4.2.10, pydantic 2.14.4) | 310 passed, 1 skipped in 31.02s |
-| Min-deps fresh venv (Python 3.11.14, FastMCP 4.1.3, pydantic 2.14.0) | 310 passed, 1 skipped in 28.68s |
+| Max-deps fresh venv (Python 3.14, FastMCP 4.2.10, pydantic 2.14.4) | 311 passed, 1 skipped in 31.02s |
+| Min-deps fresh venv (Python 3.11.14, FastMCP 4.1.3, pydantic 2.14.0) | 311 passed, 1 skipped in 28.68s |
 
 New regression coverage includes extra top-level key omission, proxy outer-pass/global middleware
 parity, AuthMiddleware reader/direct/proxied full-envelope parity and eager mode, versioned tool
@@ -47,3 +47,17 @@ visibility with AuthMiddleware, real `RateLimitingMiddleware` protocol re-raise 
 safe 429/timeout wrappers, protocol `MCPError` over memory/HTTP/stdio direct/proxied, raw HTTP
 `tools/call` auth without/invalid token, in-process `FastMCP.call_tool` exception behavior and
 nested provider composition.
+
+## In-process ErrorHandlingMiddleware follow-up (2026-12-17)
+
+Static follow-up observation: the new unwrapping logic must not change the exception type seen
+by in-process `FastMCP.call_tool()` callers when `ErrorHandlingMiddleware` is configured.
+Fixed by unwrapping `ErrorHandlingMiddleware` MCP errors only on normalized wire paths and
+tracking transformed inner-proxy errors separately, while in-process and nested callers receive
+the original `MCPError` unchanged. Added `test_in_process_error_handling_middleware_preserves_mcp_error`
+and proxy parity assertions in `test_error_handling_middleware_unwraps_to_error_envelopes`.
+Final verification: ruff clean; locked 311 passed, 1 skipped (34.93s); max-deps FastMCP 4.2.10
+311 passed, 1 skipped (34.09s); min-deps Python 3.11/FastMCP 4.1.3/pydantic 2.14.0 311 passed,
+1 skipped (28.25s). Note: FastMCP 4.2.10 maps the ErrorHandling validation cause to `-32602`
+while 4.1.3 maps it to `-32603`; the regression test asserts the `MCPError` type and accepts
+both codes so the FastMCP-version mapping change is not pinned as kit behavior.

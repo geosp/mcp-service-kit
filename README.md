@@ -60,8 +60,9 @@ beyond the cap are untested — see [docs/CONTRACT.md](docs/CONTRACT.md)).
   text); error text was never part of the contract, so branch on `isError` and `error.code`.
   Normalization applies to wire `tools/call` results: direct in-process
   `FastMCP.call_tool()` and nested provider composition keep FastMCP's exceptions.
-  `MCPError` stays a protocol error (including FastMCP's rate limiter);
-  `ErrorHandlingMiddleware` conversions are unwrapped and normalized. Clients should keep tolerating an absent code until every
+  A direct protocol `MCPError` stays a JSON-RPC error (including FastMCP's rate limiter);
+  `ErrorHandlingMiddleware` conversions are unwrapped and normalized on wire calls, while
+  in-process/nested callers keep the original `MCPError` type. Clients should keep tolerating an absent code until every
   provider server they call is on 0.4.1+. Release order: kit
   `0.4.1`, then provider servers, then clients. No cache flush or data migration is needed.
 

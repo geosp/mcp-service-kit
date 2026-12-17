@@ -240,8 +240,9 @@ authorization denial for a resolvable tool is `authorization_error`.
 `tools/call` requests (the outer pass) and to the dynamic proxy's inner target call through
 that outer pass, using the proxy target's name so direct and proxied envelopes match.
 Direct in-process `FastMCP.call_tool()` calls (outside a request) and nested provider or
-middleware calls keep FastMCP's exception behavior — `ValidationError`, `NotFoundError` and
-`ToolError` still propagate to the caller.
+middleware calls keep FastMCP's exception behavior — `ValidationError`, `NotFoundError`,
+`ToolError` and an `ErrorHandlingMiddleware`-converted `MCPError` still propagate unchanged
+to the caller.
 
 **Provider failures keep their own shape.** A provider that returns a `ToolResult` — including
 an error result with its own `structuredContent.error.code`, or a legacy text-only error result
@@ -266,9 +267,10 @@ their server logs). `fastmcp.settings.mask_error_details` remains available for 
 non-kit behavior. A plain protocol `MCPError` raised directly (including FastMCP’s
 rate limiter) is re-raised unchanged, so its JSON-RPC message is not rewritten. A plain
 `MCPError` with a non-`MCPError` explicit cause — FastMCP’s `ErrorHandlingMiddleware`
-conversion of a tool error — is unwrapped back to that cause and normalized (so missing
-arguments still become `invalid_arguments` and unexpected failures become `internal_error`
-without the secret).
+conversion of a tool error — is unwrapped back to that cause and normalized on normalized
+wire calls (so missing arguments still become `invalid_arguments` and unexpected failures
+become `internal_error` without the secret); in-process and nested callers still receive the
+original `MCPError`).
 
 **Pass-through rules.** The normalizer only handles raised exceptions, so object success
 `structuredContent` is never wrapped and error results are never validated against a
@@ -402,8 +404,8 @@ pipeline behavior are unchanged.
   `tools/call` results.
 - **Protocol caveat.** A direct protocol `MCPError` (including FastMCP's rate limiter and
   missing-client-capability) remains a JSON-RPC error and is not passed through the envelope
-  or redaction; `ErrorHandlingMiddleware` conversions are unwrapped to their cause and
-  normalized.
+  or redaction; on wire calls `ErrorHandlingMiddleware` conversions are unwrapped to their
+  cause and normalized, while in-process/nested calls keep the original `MCPError`.
 - **Preserved behavior.** Provider-returned error results (including `quota_exceeded`) and
   `output_validation_failed` keep their exact `structuredContent`; success object content is
   never wrapped; protocol-level errors (`MCPError`, malformed JSON-RPC/params, HTTP auth

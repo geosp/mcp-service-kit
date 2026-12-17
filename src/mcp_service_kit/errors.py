@@ -68,6 +68,9 @@ _call_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
 _middleware_mcp_errors: contextvars.ContextVar[list[BaseException] | None] = (
     contextvars.ContextVar("mcp_service_kit_middleware_mcp_errors", default=None)
 )
+_transformed_mcp_errors: contextvars.ContextVar[
+    list[tuple[MCPError, BaseException]] | None
+] = contextvars.ContextVar("mcp_service_kit_transformed_mcp_errors", default=None)
 _proxy_request_active: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "mcp_service_kit_error_proxy_request", default=False
 )
@@ -443,6 +446,17 @@ def _is_request_call(context: MiddlewareContext[mt.CallToolRequestParams]) -> bo
     return getattr(fastmcp_context, "request_context", None) is not None
 
 
+def _recorded_transformed_error(exc: BaseException) -> BaseException | None:
+    recorded = _transformed_mcp_errors.get()
+    if not recorded:
+        return None
+    chain_ids = {id(item) for item in _walk_causes(exc)}
+    for wrapper, cause in reversed(recorded):
+        if id(wrapper) in chain_ids:
+            return cause
+    return None
+
+
 def _recorded_mcp_error(exc: BaseException) -> BaseException | None:
     recorded = _middleware_mcp_errors.get()
     if not recorded:
@@ -488,13 +502,23 @@ class ErrorNormalizationMiddleware(Middleware):
         try:
             return await call_next(context)
         except MCPError as exc:
-            recorded = _middleware_mcp_errors.get()
-            if (
-                recorded is not None
-                and _call_depth.get() > 0
-                and _proxy_request_active.get()
-            ):
-                recorded.append(exc)
+            unwrapped = _unwrap_mcp_error(exc)
+            if unwrapped is not exc:
+                transformed = _transformed_mcp_errors.get()
+                if (
+                    transformed is not None
+                    and _call_depth.get() > 0
+                    and _proxy_request_active.get()
+                ):
+                    transformed.append((exc, unwrapped))
+            else:
+                recorded = _middleware_mcp_errors.get()
+                if (
+                    recorded is not None
+                    and _call_depth.get() > 0
+                    and _proxy_request_active.get()
+                ):
+                    recorded.append(exc)
             raise
 
     async def on_call_tool(
@@ -505,9 +529,11 @@ class ErrorNormalizationMiddleware(Middleware):
         depth = _call_depth.get()
         depth_token = _call_depth.set(depth + 1)
         errors_token = None
+        transformed_token = None
         proxy_token = None
         if depth == 0:
             errors_token = _middleware_mcp_errors.set([])
+            transformed_token = _transformed_mcp_errors.set([])
             proxy_token = _proxy_request_active.set(
                 _proxy_target(context, self._proxy_name) is not None
             )
@@ -520,7 +546,17 @@ class ErrorNormalizationMiddleware(Middleware):
                 if unwrapped is not exc:
                     if should_normalize and depth == 0:
                         return await self._normalize(context, unwrapped)
-                    raise unwrapped
+                    transformed = _transformed_mcp_errors.get()
+                    if (
+                        transformed is not None
+                        and depth > 0
+                        and _proxy_request_active.get()
+                    ):
+                        transformed.append((exc, unwrapped))
+                    # Preserve ErrorHandlingMiddleware's MCPError type for
+                    # in-process and nested callers instead of replacing it
+                    # with the underlying FastMCP exception.
+                    raise
                 recorded = _middleware_mcp_errors.get()
                 if (
                     recorded is not None
@@ -535,12 +571,17 @@ class ErrorNormalizationMiddleware(Middleware):
                 recorded_error = _recorded_mcp_error(exc)
                 if recorded_error is not None:
                     raise recorded_error
+                transformed_error = _recorded_transformed_error(exc)
+                if transformed_error is not None:
+                    return await self._normalize(context, transformed_error)
                 return await self._normalize(context, exc)
         finally:
             if proxy_token is not None:
                 _proxy_request_active.reset(proxy_token)
             if errors_token is not None:
                 _middleware_mcp_errors.reset(errors_token)
+            if transformed_token is not None:
+                _transformed_mcp_errors.reset(transformed_token)
             _call_depth.reset(depth_token)
 
     async def _normalize(

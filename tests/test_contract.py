@@ -1182,7 +1182,28 @@ async def test_error_handling_middleware_unwraps_to_error_envelopes():
             assert "secret" not in str(dump(crash)).lower()
             missing = await client.call_tool_mcp("get_person", {})
             assert missing.structured_content["error"]["code"] == INVALID_ARGUMENTS
+            if mode == "dynamic":
+                proxied_crash = await proxied(client, "crash", {})
+                assert dump(proxied_crash) == dump(crash)
+                proxied_missing = await proxied(client, "get_person", {})
+                assert dump(proxied_missing) == dump(missing)
 
+
+async def test_in_process_error_handling_middleware_preserves_mcp_error():
+    for mode in MODES:
+        app = make_server(mode, ErrorHandlingMiddlewareServer).create_mcp_app()
+        with pytest.raises(MCPError) as crash:
+            await app.call_tool("crash", {})
+        assert crash.value.error.code == -32603
+        assert isinstance(crash.value.__cause__, ToolError)
+        with pytest.raises(MCPError) as missing:
+            await app.call_tool("get_person", {})
+        assert missing.value.error.code in {-32602, -32603}
+        assert isinstance(missing.value.__cause__, FastMCPValidationError)
+        with pytest.raises(MCPError) as unknown:
+            await app.call_tool("no_such_tool", {})
+        assert unknown.value.error.code == -32001
+        assert isinstance(unknown.value.__cause__, NotFoundError)
 
 async def test_auth_middleware_refusals_in_eager_mode():
     async with token_clients("eager", AuthMiddlewareServer) as eager:

@@ -196,8 +196,11 @@ never checked against a success-only `outputSchema`.
 - Service-middleware `MCPError`s on the proxy inner pass or its `tools/list` catalog fetch are
   recorded via a request-scoped ContextVar and the original `MCPError` is re-raised at the outer
   pass. FastMCP `ErrorHandlingMiddleware` plain `MCPError` conversions with a non-`MCPError`
-  cause are unwrapped back to that cause and normalized so missing arguments remain
-  `invalid_arguments` and unexpected failures remain redacted `internal_error`.
+  cause are unwrapped back to that cause and normalized on wire calls so missing arguments
+  remain `invalid_arguments` and unexpected failures remain redacted `internal_error`.
+  In-process and nested callers keep the original `MCPError` exception type that
+  `ErrorHandlingMiddleware` raises; only wire normalization (or the proxy outer pass via the
+  transformed-error tracking map) uses the underlying cause.
 - Because framework exceptions are normalized at the outer pass after service middleware
   unwinds, normalized envelopes bypass `ResponseLimitingMiddleware` for both direct and proxied
   calls; `output_validation_failed` is still produced innermost and passes through service
