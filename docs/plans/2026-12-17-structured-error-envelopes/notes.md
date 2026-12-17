@@ -163,8 +163,8 @@ never checked against a success-only `outputSchema`.
 - Because the change is additive and ADR-0004 reserves minor bumps for breaking changes,
   prepare a `0.4.1` patch release entry and an "Upgrading from 0.4" section; no breaking version
   signal is needed. Clients still tolerate an absent code during rollout until provider servers
-  upgrade. Update ADR-0005's audit list with the FastMCP exception classes and
-  `get_http_status_code`/`is_timeout_error` utilities consumed.
+  upgrade. Record the FastMCP exception classes and `get_http_status_code`/`is_timeout_error`
+  utilities in ADR-0006 and `pyproject.toml`; never edit ADR-0005.
 
 ## Verification plan
 
@@ -179,3 +179,29 @@ never checked against a success-only `outputSchema`.
 - Client recipe tests for the new codes in both modes/transports for R8-R9.
 - Full suite: `uv run pytest`, `uv run ruff check`, wheel build check (`uv build` plus import
   without `[redis]`), and if available max-deps check in a scratch environment.
+
+## Impl review round 2 amendments
+
+- Normalization is scoped to wire `tools/call` requests at the outer pass. Direct in-process
+  `FastMCP.call_tool()` and nested provider/middleware calls keep FastMCP's exception behavior.
+  The proxy's inner pass is not normalized; its errors propagate to the outer pass, which names
+  the proxy target effectively so direct/proxied envelopes and log lines match.
+- Classification handles `AuthMiddleware` refusals by re-checking resolution with
+  `_requested_version(context.message.meta)`, so a missing version stays `unknown_tool`. Tool
+  authorization messages are canonical and tool-independent (`Authorization failed` or
+  `Insufficient scope: Required: ...`), and `unknown_tool` is the fixed `Unknown tool` with no
+  name echo.
+- Unexpected top-level argument keys (`unexpected_keyword_argument`) are client input and are
+  omitted from `field` and the message; hundreds of nested mapping keys remain omitted.
+- Service-middleware `MCPError`s on the proxy inner pass or its `tools/list` catalog fetch are
+  recorded via a request-scoped ContextVar and the original `MCPError` is re-raised at the outer
+  pass. FastMCP `ErrorHandlingMiddleware` plain `MCPError` conversions with a non-`MCPError`
+  cause are unwrapped back to that cause and normalized so missing arguments remain
+  `invalid_arguments` and unexpected failures remain redacted `internal_error`.
+- Because framework exceptions are normalized at the outer pass after service middleware
+  unwinds, normalized envelopes bypass `ResponseLimitingMiddleware` for both direct and proxied
+  calls; `output_validation_failed` is still produced innermost and passes through service
+  middleware. `MCPError` is re-raised unchanged for direct protocol errors.
+- CONTRACT restores the `output_validation_failed` guidance and adds task-failure, transformed
+  tool, visibility-race and protocol-`MCPError` limits. ADR-0006 supersedes ADR-0003 in full and
+  carries forward its `isError`/provider-code rules. README pins stay on released v0.4.0.

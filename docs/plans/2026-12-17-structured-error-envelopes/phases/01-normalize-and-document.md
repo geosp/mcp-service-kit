@@ -6,7 +6,7 @@ branch: feat/5-structured-error-envelopes
 base: a90a076f83bff1ff1390afca984d27df0310e3fb
 delivers: [R1, R2, R3, R4, R5, R6, R7, R8, R9]
 design_review: { status: passed, rounds: 1, last: 2026-12-17 }
-impl_review: { status: passed, rounds: 1, last: 2026-12-17 }
+impl_review: { status: passed, rounds: 2, last: 2026-12-17 }
 approved: 2026-12-17
 ---
 

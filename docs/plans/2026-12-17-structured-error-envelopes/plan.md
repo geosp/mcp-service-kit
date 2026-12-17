@@ -266,8 +266,9 @@ Rollback is redeploying the previous tag; clients then fall back to tolerating t
 
 | Phase | Title | Status | Delivers | Tasks |
 | --- | --- | --- | --- | --- |
-| 01 | Normalize framework tool failures and document them | draft | R1-R9 | 0/0 |
+| 01 | Normalize framework tool failures and document them | done | R1-R9 | 13/13 |
 
 ## Decision log
 
 - 2026-12-17 · impl-review round 1 · R2/R6 clarified: a missing/disabled/hidden tool stays `unknown_tool` even when `AuthMiddleware` refuses it ambiguously, while an authorization denial for a resolvable tool is `authorization_error`; classification follows explicit `__cause__` links only. The change resolves a conflict between R2 and R6 without changing the plan's direction.
+- 2026-12-17 · impl-review round 2 · normalization scoped to wire `tools/call` outer passes (in-process/nested exceptions preserved); proxy failures use effective target names; service-middleware `MCPError`s re-raised via request-context marker; `ErrorHandlingMiddleware` conversions unwrapped to preserve envelopes/redaction.

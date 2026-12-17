@@ -25,19 +25,19 @@ The package isn't on PyPI yet. Install a tagged release straight from GitHub
 
 ```bash
 # core
-pip install "mcp-service-kit @ git+https://github.com/geosp/mcp-service-kit@v0.4.1"
+pip install "mcp-service-kit @ git+https://github.com/geosp/mcp-service-kit@v0.4.0"
 # with create_redis_store()
-pip install "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.4.1"
+pip install "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.4.0"
 
 # with uv (records the exact commit in uv.lock)
-uv add "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit" --tag v0.4.1
+uv add "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit" --tag v0.4.0
 ```
 
 To depend on it from another project, pin the tag in `pyproject.toml`:
 
 ```toml
 dependencies = [
-    "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.4.1",
+    "mcp-service-kit[redis] @ git+https://github.com/geosp/mcp-service-kit@v0.4.0",
 ]
 ```
 
@@ -55,10 +55,14 @@ beyond the cap are untested — see [docs/CONTRACT.md](docs/CONTRACT.md)).
   `authorization_error` (see [docs/CONTRACT.md](docs/CONTRACT.md#errors)). Provider
   error results and `output_validation_failed` keep their existing codes and structured
   content; protocol-level failures stay JSON-RPC/HTTP errors. Messages are bounded and
-  sanitized (no raw input values, tracebacks or internal exception text; explicit safe
-  provider `ToolError` messages remain bounded provider text); error text was never part
-  of the contract, so branch on `isError` and `error.code`. Clients should keep tolerating
-  an absent code until every provider server they call is on 0.4.1+. Release order: kit
+  sanitized (no raw input values, unexpected argument keys, tracebacks or internal exception
+  text; explicit safe provider `ToolError`/`AuthorizationError` text stays bounded provider
+  text); error text was never part of the contract, so branch on `isError` and `error.code`.
+  Normalization applies to wire `tools/call` results: direct in-process
+  `FastMCP.call_tool()` and nested provider composition keep FastMCP's exceptions.
+  `MCPError` stays a protocol error (including FastMCP's rate limiter);
+  `ErrorHandlingMiddleware` conversions are unwrapped and normalized. Clients should keep tolerating an absent code until every
+  provider server they call is on 0.4.1+. Release order: kit
   `0.4.1`, then provider servers, then clients. No cache flush or data migration is needed.
 
 ### Upgrading from 0.3

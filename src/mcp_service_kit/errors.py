@@ -14,6 +14,7 @@ so the package keeps importing without the optional ``[redis]`` extra.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 from collections.abc import Iterator, Mapping
 from typing import Any, get_args
@@ -28,6 +29,10 @@ from fastmcp.exceptions import (
 )
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+
+# FastMCP's own AuthMiddleware resolves the requested tool version this way;
+# reusing it keeps the visibility re-check looking up the same tool version.
+from fastmcp.server.middleware.authorization import _requested_version
 from fastmcp.tools import ToolResult
 from fastmcp.utilities.exceptions import get_http_status_code, is_timeout_error
 from mcp.shared.exceptions import MCPError
@@ -50,6 +55,22 @@ MAX_FIELD_LENGTH = 64
 MAX_ITEM_MESSAGE_LENGTH = 200
 
 _FALLBACK_INTERNAL_MESSAGE = "Tool call failed with an internal error"
+_UNKNOWN_TOOL_MESSAGE = "Unknown tool"
+_EXTRA_TOP_LEVEL_ERROR_TYPES = frozenset(
+    {"unexpected_keyword_argument", "unexpected_positional_argument"}
+)
+_AUTHORIZATION_MESSAGE = "Authorization failed"
+_ERROR_HANDLING_MCP_CODES = frozenset({-32603, -32602, -32001, -32002, -32000})
+
+_call_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "mcp_service_kit_error_call_depth", default=0
+)
+_middleware_mcp_errors: contextvars.ContextVar[list[BaseException] | None] = (
+    contextvars.ContextVar("mcp_service_kit_middleware_mcp_errors", default=None)
+)
+_proxy_request_active: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "mcp_service_kit_error_proxy_request", default=False
+)
 
 _BUILTIN_ERROR_TYPES = frozenset(get_args(ErrorType))
 
@@ -61,6 +82,8 @@ _SAFE_VALIDATION_MESSAGES = {
     "missing_argument": "Missing required argument",
     "missing_required_argument": "Missing required argument",
     "extra_forbidden": "Unexpected argument",
+    "unexpected_keyword_argument": "Unexpected argument",
+    "unexpected_positional_argument": "Unexpected argument",
     "int_parsing": "Input should be a valid integer",
     "int_type": "Input should be a valid integer",
     "float_parsing": "Input should be a valid number",
@@ -184,16 +207,18 @@ def _invalid_arguments_details(
     for item in pydantic_error.errors(
         include_url=False, include_input=False
     )[:MAX_DETAIL_ERRORS]:
+        raw_type = item.get("type")
+        error_type = _safe_error_type(raw_type)
         raw_loc = item.get("loc") or ()
         field: str | None = None
-        if raw_loc:
+        # An unexpected top-level argument key is client input, not a declared
+        # parameter: never copy it into details or the message.
+        if raw_loc and error_type not in _EXTRA_TOP_LEVEL_ERROR_TYPES:
             first = raw_loc[0]
             if isinstance(first, str):
                 field = first[:MAX_FIELD_LENGTH]
             elif isinstance(first, int):
                 field = str(first)
-        raw_type = item.get("type")
-        error_type = _safe_error_type(raw_type)
         detail = _safe_validation_detail(error_type)[:MAX_ITEM_MESSAGE_LENGTH]
         entry: dict[str, Any] = {"type": error_type, "message": detail}
         if field is not None:
@@ -225,8 +250,8 @@ def _invalid_arguments(tool_name: str, exc: BaseException) -> tuple[str, str, di
     return INVALID_ARGUMENTS, invalid_arguments_message(tool_name, details), details
 
 
-def _unknown_tool_message(tool_name: Any) -> str:
-    return bounded_message("Unknown tool", repr(_tool_label(tool_name)))
+def _unknown_tool_message() -> str:
+    return _UNKNOWN_TOOL_MESSAGE
 
 
 def _proxy_target(
@@ -240,6 +265,16 @@ def _proxy_target(
         return None
     target = arguments.get("name")
     return target if isinstance(target, str) else None
+
+
+def _effective_tool_name(
+    context: MiddlewareContext[mt.CallToolRequestParams],
+    proxy_name: str | None,
+) -> str:
+    target = _proxy_target(context, proxy_name)
+    if target is not None:
+        return target
+    return getattr(context.message, "name", "") or ""
 
 
 def _internal_message(tool_name: Any) -> str:
@@ -263,6 +298,18 @@ def _is_safe_fastmcp_wrapped_tool_error(exc: ToolError) -> bool:
     return is_timeout_error(cause) or get_http_status_code(cause) == 429
 
 
+def _authorization_message(exc: AuthorizationError) -> str:
+    if isinstance(exc, InsufficientScopeError):
+        scopes = getattr(exc, "required_scopes", None) or []
+        if scopes:
+            return bounded_message(
+                "Insufficient scope",
+                "Required: " + ", ".join(str(scope) for scope in scopes),
+            )
+        return "Insufficient scope"
+    return _AUTHORIZATION_MESSAGE
+
+
 async def _is_missing_or_hidden(
     context: MiddlewareContext[mt.CallToolRequestParams], tool_name: str
 ) -> bool:
@@ -283,7 +330,8 @@ async def _is_missing_or_hidden(
     if fastmcp is None:
         return False
     try:
-        return await fastmcp.get_tool(tool_name) is None
+        version = _requested_version(getattr(context.message, "meta", None))
+        return await fastmcp.get_tool(tool_name, version=version) is None
     except Exception:
         return False
 
@@ -293,25 +341,18 @@ async def _classify(
     context: MiddlewareContext[mt.CallToolRequestParams],
     proxy_name: str | None,
 ) -> tuple[str, str, dict[str, Any] | None]:
-    tool_name = getattr(context.message, "name", "") or ""
-    proxy_target = _proxy_target(context, proxy_name)
+    tool_name = _effective_tool_name(context, proxy_name)
     cause_chain = list(_walk_causes(exc))
 
     for item in cause_chain:
         if isinstance(item, FastMCPValidationError):
             return _invalid_arguments(tool_name, exc)
         if isinstance(item, (NotFoundError, DisabledError)):
-            unknown_name = proxy_target if proxy_target is not None else tool_name
-            return UNKNOWN_TOOL, _unknown_tool_message(unknown_name), None
+            return UNKNOWN_TOOL, _unknown_tool_message(), None
         if isinstance(item, AuthorizationError):
-            if (
-                not isinstance(item, InsufficientScopeError)
-                and await _is_missing_or_hidden(context, tool_name)
-            ):
-                unknown_name = proxy_target if proxy_target is not None else tool_name
-                return UNKNOWN_TOOL, _unknown_tool_message(unknown_name), None
-            message = _bounded_text(item) or "Authorization failed"
-            return AUTHORIZATION_ERROR, message, None
+            if await _is_missing_or_hidden(context, tool_name):
+                return UNKNOWN_TOOL, _unknown_tool_message(), None
+            return AUTHORIZATION_ERROR, _authorization_message(item), None
 
     # The proxy refuses synthetic targets with a ValueError, which FastMCP's
     # core wraps into a ToolError from that ValueError. Check after the known
@@ -342,8 +383,7 @@ async def _classify(
 
     if isinstance(exc, ToolError):
         if exc.__cause__ is None:
-            message = _bounded_text(exc) or "Tool call failed"
-            return TOOL_ERROR, message, None
+            return TOOL_ERROR, _bounded_text(exc) or "Tool call failed", None
         if _is_safe_fastmcp_wrapped_tool_error(exc):
             return TOOL_ERROR, _bounded_text(exc), None
 
@@ -368,41 +408,148 @@ def _log_failure(tool_name: Any, code: str, exc: BaseException) -> None:
     )
 
 
+def _unwrap_mcp_error(exc: BaseException) -> BaseException:
+    """Undo FastMCP ErrorHandlingMiddleware's conversion of tool errors.
+
+    Its plain MCPError wraps the original tool/core exception as an explicit
+    cause; re-classifying that cause keeps the kit envelope and redaction
+    (missing arguments stay invalid_arguments, unexpected failures stay
+    internal_error). Direct protocol MCPErrors, including RateLimitError and
+    missing-client-capability, have no such cause and stay protocol errors.
+    """
+    if (
+        type(exc) is MCPError
+        and exc.error.code in _ERROR_HANDLING_MCP_CODES
+        and exc.__cause__ is not None
+        and not isinstance(exc.__cause__, MCPError)
+    ):
+        return exc.__cause__
+    return exc
+
+
+def _is_request_call(context: MiddlewareContext[mt.CallToolRequestParams]) -> bool:
+    """True for a wire/MCP request call, False for direct in-process FastMCP calls.
+
+    In-process ``FastMCP.call_tool()`` keeps its old exception behavior (it
+    raises ToolError/ValidationError/NotFoundError) for provider code and
+    tests; wire tools/call results are the contract the normalizer owns.
+    Unit tests with a bare context (no real FastMCP context) are normalized.
+    """
+    fastmcp_context = getattr(context, "fastmcp_context", None)
+    if fastmcp_context is None:
+        return False
+    if not hasattr(fastmcp_context, "fastmcp"):
+        return True
+    return getattr(fastmcp_context, "request_context", None) is not None
+
+
+def _recorded_mcp_error(exc: BaseException) -> BaseException | None:
+    recorded = _middleware_mcp_errors.get()
+    if not recorded:
+        return None
+    chain_ids = {id(item) for item in _walk_causes(exc)}
+    for error in reversed(recorded):
+        if id(error) in chain_ids:
+            return error
+    return None
+
+
 class ErrorNormalizationMiddleware(Middleware):
     """
     Turn framework exceptions from a tool call into structured error results.
 
     Runs outermost so it sees failures from the tool core and from service
     middleware. It only handles raised exceptions; returned values, including
-    provider error results and successful structured content, pass through
-    unchanged. Protocol-level ``MCPError`` values are re-raised. Any failure
-    while classifying, logging or building the envelope falls back to a
-    generic ``internal_error`` result instead of escaping as a JSON-RPC error.
+    provider error results, pass through unchanged. Protocol-level ``MCPError``
+    values are re-raised. Any failure while classifying, logging or building
+    the envelope falls back to a generic ``internal_error`` result instead of
+    escaping as a JSON-RPC error.
+
+    Normalization applies to wire ``tools/call`` requests at the request's
+    outer pass. Direct in-process ``FastMCP.call_tool()`` calls and nested
+    tool/middleware calls keep their FastMCP exception behavior; the dynamic
+    proxy's inner call is normalized by the outer request pass with the proxy
+    target's name, so direct and proxied wire calls produce the same envelope.
     """
 
     def __init__(self, proxy_name: str | None = None) -> None:
         self._proxy_name = proxy_name
+
+    async def on_request(
+        self,
+        context: MiddlewareContext[mt.Request[Any, Any]],
+        call_next: CallNext[mt.Request[Any, Any], Any],
+    ) -> Any:
+        # Service middleware can raise MCPError from on_request, including on
+        # the proxy's internal tools/list catalog fetch where on_call_tool is
+        # not the active hook. Record protocol errors seen inside a proxy call
+        # so the outer pass can re-raise the original MCPError instead of
+        # FastMCP's core wrapping it into a ToolError.
+        try:
+            return await call_next(context)
+        except MCPError as exc:
+            recorded = _middleware_mcp_errors.get()
+            if (
+                recorded is not None
+                and _call_depth.get() > 0
+                and _proxy_request_active.get()
+            ):
+                recorded.append(exc)
+            raise
 
     async def on_call_tool(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
+        depth = _call_depth.get()
+        depth_token = _call_depth.set(depth + 1)
+        errors_token = None
+        proxy_token = None
+        if depth == 0:
+            errors_token = _middleware_mcp_errors.set([])
+            proxy_token = _proxy_request_active.set(
+                _proxy_target(context, self._proxy_name) is not None
+            )
         try:
-            return await call_next(context)
-        except MCPError:
-            raise
-        except Exception as exc:
-            return await self._normalize(context, exc)
+            should_normalize = depth == 0 and _is_request_call(context)
+            try:
+                return await call_next(context)
+            except MCPError as exc:
+                unwrapped = _unwrap_mcp_error(exc)
+                if unwrapped is not exc:
+                    if should_normalize and depth == 0:
+                        return await self._normalize(context, unwrapped)
+                    raise unwrapped
+                recorded = _middleware_mcp_errors.get()
+                if (
+                    recorded is not None
+                    and depth > 0
+                    and _proxy_request_active.get()
+                ):
+                    recorded.append(exc)
+                raise
+            except Exception as exc:
+                if not should_normalize or depth > 0:
+                    raise
+                recorded_error = _recorded_mcp_error(exc)
+                if recorded_error is not None:
+                    raise recorded_error
+                return await self._normalize(context, exc)
+        finally:
+            if proxy_token is not None:
+                _proxy_request_active.reset(proxy_token)
+            if errors_token is not None:
+                _middleware_mcp_errors.reset(errors_token)
+            _call_depth.reset(depth_token)
 
     async def _normalize(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         exc: BaseException,
     ) -> ToolResult:
-        tool_name: Any = None
+        tool_name = _effective_tool_name(context, self._proxy_name)
         try:
-            tool_name = getattr(context.message, "name", "") or ""
             code, message, details = await _classify(exc, context, self._proxy_name)
         except Exception:
             code = INTERNAL_ERROR

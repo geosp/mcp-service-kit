@@ -188,23 +188,38 @@ instructions on connect.
 
 FastMCP turns framework failures into text-only `isError: true` results. Since 0.4.1 the
 factory adds `ErrorNormalizationMiddleware` first in the middleware list, so it is outermost
-and sees exceptions from both the tool core and service middleware:
+and sees exceptions from the tool core and service middleware on wire `tools/call` requests:
 
+- Normalization applies to wire `tools/call` requests at the request's outer pass. Direct
+  in-process `FastMCP.call_tool()` calls (outside a request) and nested provider/middleware
+  calls keep FastMCP's exception behavior. The dynamic proxy's inner target call is left to
+  the outer pass, which labels failures with the proxy target's name so direct and proxied
+  calls return the same envelope.
 - It catches raised exceptions (except protocol-level `MCPError`, which is re-raised) and
   returns the same `{"error": {"code", "message", "details"?}}` envelope as output validation,
   with stable codes `invalid_arguments`, `unknown_tool`, `internal_error`, `tool_error` and
   `authorization_error`.
-- Classification uses exception types and cause chains (`ValidationError` →
-  `invalid_arguments`, `NotFoundError`/`DisabledError` → `unknown_tool`, unchained/safe
-  `ToolError` → `tool_error`, `AuthorizationError` → `authorization_error`, everything else →
-  `internal_error`). It never matches message text and never copies exception text to clients.
-- `invalid_arguments` details contain only top-level field names and kit-owned safe messages;
-  raw inputs, Pydantic URLs and custom validator messages are discarded. A fail-safe fallback
-  returns a generic `internal_error` if normalization itself fails.
-- Returned values pass through untouched: provider structured/text-only error results, success
-  object `structuredContent`, input requests and non-`ToolResult` values are never wrapped or
-  validated against a success schema. Kit logs record tool name, code and exception class
-  names only.
+- Classification uses exception types and explicit `__cause__` chains (`ValidationError` →
+  `invalid_arguments`, `NotFoundError` → `unknown_tool`, unchained/safe `ToolError` →
+  `tool_error`, `AuthorizationError` → `authorization_error`, everything else →
+  `internal_error`). When `AuthMiddleware` refuses a tool it re-checks whether the tool
+  resolves for the caller using the request's version; unresolvable tools stay
+  `unknown_tool`, while resolvable denials are tool-independent `authorization_error`.
+  Protocol errors from service middleware (including on the proxy's `tools/list` catalog
+  fetch) are recorded and re-raised as the original `MCPError` on the outer pass.
+- `invalid_arguments` details contain only declared top-level field names and kit-owned safe
+  messages; raw inputs, unexpected top-level keys, Pydantic URLs and custom validator
+  messages are discarded. `unknown_tool` is the fixed text `Unknown tool` (no tool name) and
+  authorization messages are tool-independent for direct/proxy parity. A fail-safe fallback
+  returns a generic `internal_error` if classification/logging/envelope construction fails
+  or logging itself raises.
+- Returned values pass through untouched: provider structured/text-only error results,
+  success object `structuredContent`, input requests and non-`ToolResult` values are never
+  wrapped or validated against a success schema. Kit logs record effective tool name, code
+  and exception class names only.
+- Normalized framework error results are built after service middleware unwinds, so
+  result-reshaping middleware such as `ResponseLimitingMiddleware` does not see them; the
+  kit's `output_validation_failed` result is produced innermost and can still be reshaped.
 
 The client-facing rules are in [CONTRACT.md](CONTRACT.md#errors).
 

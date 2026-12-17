@@ -18,6 +18,17 @@
 
 ### Changed
 
+- Normalization applies to wire `tools/call` requests and the dynamic proxy's outer pass;
+  direct in-process `FastMCP.call_tool()` and nested provider/middleware calls keep
+  FastMCP's exception behavior. Proxied framework failures now use the proxy target's name,
+  match direct messages/envelopes, and re-raise service-middleware `MCPError`s (for example
+  `RateLimitingMiddleware`) as the original protocol error. A plain `MCPError` with a
+  non-`MCPError` explicit cause (FastMCP `ErrorHandlingMiddleware` conversion) is unwrapped
+  back to that cause and normalized so the envelope and redaction still apply.
+- `unknown_tool` content text is the fixed `Unknown tool` (it no longer echoes the requested
+  name), `invalid_arguments` omits unexpected top-level argument keys from details/message,
+  and authorization messages are tool-independent with bounded required scopes. A direct
+  protocol `MCPError` (including `RateLimitingMiddleware`) remains a JSON-RPC error.
 - Error text for framework failures is now a bounded safe message; it was never part of the
   contract, so clients should branch on `isError` and `error.code`. `docs/CONTRACT.md` adds
   the error-code table, retry caveat, redaction rules and migration from 0.4. No breaking

@@ -210,7 +210,7 @@ async def test_unknown_proxy_target_uses_target_name():
         )
     )
     assert error["code"] == UNKNOWN_TOOL
-    assert error["message"] == "Unknown tool: 'nope'"
+    assert error["message"] == "Unknown tool"
 
 
 async def test_disabled_tool_is_unknown():
@@ -426,6 +426,23 @@ async def test_fail_safe_classification_and_logging_failures(monkeypatch):
     assert result.is_error is True
     assert result.structured_content["error"]["code"] == INTERNAL_ERROR
     assert "domain failure" not in str(result.model_dump())
+
+
+async def test_proxy_outer_failure_uses_target_name_in_message_and_log(caplog):
+    with caplog.at_level(logging.WARNING, logger="mcp_service_kit.errors"):
+        error = envelope(
+            await run(
+                RuntimeError("secret"),
+                tool_name=CALL_TOOL_NAME,
+                arguments={"name": "get_person", "arguments": {}},
+                proxy_name=CALL_TOOL_NAME,
+            )
+        )
+    assert error["code"] == INTERNAL_ERROR
+    assert error["message"] == "Tool 'get_person' failed with an internal error"
+    message = caplog.records[-1].getMessage()
+    assert "'get_person'" in message
+    assert "'call_tool'" not in message
 
 
 async def test_kit_log_line_is_redacted(caplog):

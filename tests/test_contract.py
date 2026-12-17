@@ -25,8 +25,9 @@ import pytest
 import pytest_asyncio
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
-from fastmcp.server.auth import require_scopes
-from fastmcp.server.middleware.authorization import AuthMiddleware
+from fastmcp.exceptions import NotFoundError, ToolError
+from fastmcp.exceptions import ValidationError as FastMCPValidationError
+from fastmcp.server.middleware.rate_limiting import RateLimitingMiddleware
 from fastmcp.server.transforms.search import BM25SearchTransform
 from mcp.shared.exceptions import MCPError
 from mcp.types import ElicitResult
@@ -67,12 +68,20 @@ from .contract_service import (
     TYPED_ERROR_TOOL,
     TYPED_TOOLS,
     UNSTRUCTURED_TOOL,
+    AuthMiddlewareServer,
+    CompositionServer,
     ContractServer,
+    ErrorHandlingMiddlewareServer,
+    GlobalMiddlewareFailureServer,
     MiddlewareFailureServer,
     ProtocolServer,
+    RateLimitedServer,
     ReservedNameServer,
     SearchServer,
+    TokenServer,
     ValidationServer,
+    VersionedAuthMiddlewareServer,
+    VersionedServer,
 )
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -473,13 +482,6 @@ async def test_restricted_tools_follow_the_transports_auth_model(clients):
             assert direct.structured_content == {"result": payload}, name
 
 
-class TokenServer(ContractServer):
-    tokens = {
-        "admin-token": {"client_id": "operator", "scopes": ["admin"]},
-        "reader-token": {"client_id": "reader", "scopes": []},
-    }
-
-
 @asynccontextmanager
 async def token_clients(tool_discovery: str, server_class=TokenServer):
     """One TokenServer over HTTP, and a connected client for each of its tokens."""
@@ -736,6 +738,13 @@ FRAMEWORK_FAILURE_CASES = {
     "unknown_tool": ("no_such_tool", {}, UNKNOWN_TOOL),
     "tool_error": ("tool_error", {}, TOOL_ERROR),
     "custom_validator": ("validated_tool", {"value": "wire-secret-xyz"}, INVALID_ARGUMENTS),
+    "unexpected_argument": (
+        "get_person",
+        {"name": "ann", "sk_live_SECRETKEY": 5},
+        INVALID_ARGUMENTS,
+    ),
+    "rate_limited": ("rate_limited", {}, TOOL_ERROR),
+    "upstream_timeout": ("upstream_timeout", {}, TOOL_ERROR),
     "crash": ("crash", {}, INTERNAL_ERROR),
 }
 
@@ -772,6 +781,17 @@ async def test_framework_errors_match_across_modes_and_paths(clients, case):
         assert "wire-secret-xyz" not in str(dumped)
         assert "secret-wire" not in str(dumped)
         assert error["details"]["errors"][0]["field"] == "value"
+    if case == "unexpected_argument":
+        assert "sk_live_SECRETKEY" not in str(dumped)
+        assert "field" not in error["details"]["errors"][0]
+        assert error["details"]["errors"][0]["type"] == "unexpected_keyword_argument"
+        assert error["message"] == "Invalid arguments for tool 'get_person': Unexpected argument"
+    if case == "rate_limited":
+        assert error["message"] == "Rate limited by upstream API, please retry later"
+        assert "secret-429" not in str(dumped)
+    if case == "upstream_timeout":
+        assert error["message"] == "Upstream request timed out, please retry"
+        assert "secret-timeout" not in str(dumped)
     if case == "tool_error":
         assert error["message"] == "domain failure: quota exceeded"
     if case == "crash":
@@ -843,6 +863,17 @@ async def test_service_middleware_failures_are_normalized(
         assert len(error["message"]) > 10, way
         if secret:
             assert secret not in str(dump(result)), way
+    assert dump(results["direct"]) == dump(results["dynamic direct"])
+    assert dump(results["direct"]) == dump(results["proxied"])
+
+
+async def test_framework_errors_bypass_all_tool_response_limiter(middleware_clients):
+    results = await both_ways(middleware_clients, "get_person", {})
+    for way, result in results.items():
+        assert result.is_error is True, way
+        error = result.structured_content["error"]
+        assert error["code"] == INVALID_ARGUMENTS, (way, error)
+        assert len(error["message"]) > 10, way
     assert dump(results["direct"]) == dump(results["dynamic direct"])
     assert dump(results["direct"]) == dump(results["proxied"])
 
@@ -925,6 +956,7 @@ async def test_http_auth_rejection_keeps_http_status():
     )
     app = server.create_asgi_app()
     path = urlsplit(server.http_endpoint_url()).path
+    headers = {"accept": "application/json, text/event-stream"}
     initialize = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -935,27 +967,49 @@ async def test_http_auth_rejection_keeps_http_status():
             "clientInfo": {"name": "test", "version": "0"},
         },
     }
+    tools_call = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "get_person", "arguments": {"name": "ann"}},
+    }
     async with app.router.lifespan_context(app):
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.post(
-                path,
-                json=initialize,
-                headers={"accept": "application/json, text/event-stream"},
-            )
-    assert response.status_code == 401
-    assert "structuredContent" not in response.text
+            responses = [
+                await client.post(path, json=initialize, headers=headers),
+                await client.post(path, json=tools_call, headers=headers),
+                await client.post(
+                    path,
+                    json=tools_call,
+                    headers={**headers, "authorization": "Bearer wrong-token"},
+                ),
+            ]
+    for response in responses:
+        assert response.status_code == 401
+        assert "structuredContent" not in response.text
+        assert "isError" not in response.text
 
 
+@pytest.mark.parametrize("transport", TRANSPORTS)
 @pytest.mark.parametrize("mode", MODES)
-async def test_tool_mcp_error_stays_a_protocol_error(mode):
-    app = make_server(mode, ProtocolServer).create_mcp_app()
-    async with Client(app) as client:
-        with pytest.raises(MCPError) as raised:
+async def test_tool_mcp_error_stays_a_protocol_error(transport, mode):
+    async with connect(
+        transport, mode, server_class=ProtocolServer, **CLIENT_TIMEOUTS
+    ) as client:
+        with pytest.raises(MCPError) as direct_raised:
             await client.call_tool_mcp("missing_capability", {})
-    assert raised.value.error.code == MISSING_REQUIRED_CLIENT_CAPABILITY
-    assert "required capability" in str(raised.value)
-    assert "structuredContent" not in str(raised.value)
+        if mode == "dynamic":
+            with pytest.raises(MCPError) as proxied_raised:
+                await proxied(client, "missing_capability", {})
+            assert (
+                proxied_raised.value.error.code
+                == direct_raised.value.error.code
+                == MISSING_REQUIRED_CLIENT_CAPABILITY
+            )
+    assert direct_raised.value.error.code == MISSING_REQUIRED_CLIENT_CAPABILITY
+    assert "required capability" in str(direct_raised.value)
+    assert "structuredContent" not in str(direct_raised.value)
 
 
 async def test_framework_error_wire_envelopes_match_across_transports():
@@ -1014,6 +1068,12 @@ async def test_framework_error_wire_envelopes_match_across_transports():
                 results = await both_ways(connected, name, {})
                 for way, result in results.items():
                     record(f"middleware:{name}:{way}", transport, result)
+        async with transport_clients(
+            transport, both_modes(server_class=GlobalMiddlewareFailureServer)
+        ) as connected:
+            results = await both_ways(connected, "get_person", {"name": "ann"})
+            for way, result in results.items():
+                record(f"global-middleware:{way}", transport, result)
 
     for label, per_transport in seen.items():
         assert set(per_transport) == set(TRANSPORTS), label
@@ -1025,11 +1085,6 @@ async def test_framework_error_wire_envelopes_match_across_transports():
                 baseline,
                 per_transport[transport],
             )
-
-
-class AuthMiddlewareServer(TokenServer):
-    def create_middleware(self) -> list:
-        return [AuthMiddleware(auth=require_scopes("admin"))]
 
 
 async def test_auth_middleware_refusals_follow_visibility_and_scope():
@@ -1044,10 +1099,110 @@ async def test_auth_middleware_refusals_follow_visibility_and_scope():
             assert through_proxy.structured_content["error"]["code"] == UNKNOWN_TOOL, name
             assert dump(through_proxy) == dump(direct), name
 
-        # A resolvable tool denied by the global scope check is authorization_error.
+        # A resolvable tool denied by the global scope check is authorization_error,
+        # with the same tool-independent safe message direct and proxied.
         direct = await reader.call_tool_mcp("get_person", {"name": "ann"})
         through_proxy = await proxied(reader, "get_person", {"name": "ann"})
         assert direct.structured_content["error"]["code"] == AUTHORIZATION_ERROR
         assert through_proxy.structured_content["error"]["code"] == AUTHORIZATION_ERROR
+        assert dump(through_proxy) == dump(direct)
+
+        # An auth=-hidden tool stays unknown_tool under the reader token both paths.
+        hidden_direct = await reader.call_tool_mcp("admin_only", RESTRICTED_ARGUMENTS)
+        hidden_proxied = await proxied(reader, "admin_only", RESTRICTED_ARGUMENTS)
+        assert hidden_direct.structured_content["error"]["code"] == UNKNOWN_TOOL
+        assert hidden_proxied.structured_content["error"]["code"] == UNKNOWN_TOOL
+        assert dump(hidden_proxied) == dump(hidden_direct)
 
 
+
+async def test_in_process_call_tool_keeps_exception_behavior():
+    for mode in MODES:
+        app = make_server(mode, ContractServer).create_mcp_app()
+        success = await app.call_tool("get_person", {"name": "ann"})
+        assert success.is_error is False
+        with pytest.raises(FastMCPValidationError):
+            await app.call_tool("get_person", {})
+        with pytest.raises(NotFoundError):
+            await app.call_tool("no_such_tool", {})
+        with pytest.raises(ToolError):
+            await app.call_tool("crash", {})
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    "server_class", [VersionedServer, VersionedAuthMiddlewareServer]
+)
+async def test_versioned_tool_visibility_uses_requested_version(mode, server_class):
+    app = make_server(mode, server_class).create_mcp_app()
+    async with Client(app) as client:
+        missing_version = await client.call_tool_mcp(
+            "versioned_add",
+            {"a": 1, "b": 2},
+            meta={"fastmcp": {"version": "9.9"}},
+        )
+        assert missing_version.is_error is True
+        assert (
+            missing_version.structured_content["error"]["code"] == UNKNOWN_TOOL
+        )
+        matched = await client.call_tool_mcp(
+            "versioned_add",
+            {"a": 1, "b": 2},
+            meta={"fastmcp": {"version": "1.0"}},
+        )
+        assert matched.is_error is False
+        assert matched.structured_content == {"result": 3}
+
+
+async def test_rate_limiting_middleware_mcp_error_stays_protocol_direct_and_proxied():
+    server = make_server("dynamic", RateLimitedServer)
+    mcp = server.create_mcp_app()
+    limiter = next(
+        m for m in mcp.middleware if isinstance(m, RateLimitingMiddleware)
+    )
+    async with Client(mcp) as client:
+        limiter.global_limiter.tokens = 0
+        with pytest.raises(MCPError) as direct_raised:
+            await client.call_tool_mcp("get_person", {"name": "ann"})
+        limiter.global_limiter.tokens = 1
+        with pytest.raises(MCPError) as proxied_raised:
+            await proxied(client, "get_person", {"name": "ann"})
+    assert direct_raised.value.error.code == -32000
+    assert proxied_raised.value.error.code == direct_raised.value.error.code
+    assert proxied_raised.value.error.message == direct_raised.value.error.message
+
+
+async def test_error_handling_middleware_unwraps_to_error_envelopes():
+    for mode in MODES:
+        app = make_server(mode, ErrorHandlingMiddlewareServer).create_mcp_app()
+        async with Client(app) as client:
+            crash = await client.call_tool_mcp("crash", {})
+            assert crash.is_error is True
+            assert crash.structured_content["error"]["code"] == INTERNAL_ERROR
+            assert "secret" not in str(dump(crash)).lower()
+            missing = await client.call_tool_mcp("get_person", {})
+            assert missing.structured_content["error"]["code"] == INVALID_ARGUMENTS
+
+
+async def test_auth_middleware_refusals_in_eager_mode():
+    async with token_clients("eager", AuthMiddlewareServer) as eager:
+        admin = eager["admin-token"]
+        reader = eager["reader-token"]
+        missing = await admin.call_tool_mcp("no_such_tool", {})
+        assert missing.structured_content["error"]["code"] == UNKNOWN_TOOL
+        hidden = await reader.call_tool_mcp("admin_only", RESTRICTED_ARGUMENTS)
+        assert hidden.structured_content["error"]["code"] == UNKNOWN_TOOL
+        denied = await reader.call_tool_mcp("get_person", {"name": "ann"})
+        assert denied.structured_content["error"]["code"] == AUTHORIZATION_ERROR
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_nested_provider_composition_keeps_exception_behavior(mode):
+    app = make_server(mode, CompositionServer).create_mcp_app()
+    async with Client(app) as client:
+        success = await client.call_tool_mcp("compose", {})
+        assert success.is_error is False
+        assert "ann" in str(success.content[0].text)
+        caught = await client.call_tool_mcp("compose_catches_failure", {})
+        assert caught.is_error is False
+        assert caught.content[0].text == "ToolError"
